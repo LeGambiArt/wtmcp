@@ -645,6 +645,49 @@ them does not remove the plaintext from git history. Rotate the
 affected credentials after migrating and consider using
 `git filter-repo` to remove the old plaintext from history.
 
+### Lazy Plugin Start
+
+With a hardware-token broker, decrypting every credential group at
+startup costs an unlock ceremony per server start — even in
+sessions that never use those plugins. `plugins.lazy_start` defers
+both the decryption and the plugin process start to the **first
+tool call** that needs the plugin:
+
+```yaml
+plugins:
+    lazy_start: true
+```
+
+- Plugins stay **cold** after startup: their tools still list
+  (from plugin.yaml), but no credentials are decrypted and no
+  handler process exists until first use. `plugin_list` shows
+  `cold` for them.
+- The first tool call on a cold plugin pays: credential decryption
+  (possibly the full vault unlock, bounded by
+  `vault_password_command_timeout`), process start, and the init
+  handshake. Concurrent callers wait on the same start. Clients
+  with short tool-call timeouts should raise them for
+  broker-backed setups, or watch for the `notifications/progress`
+  message sent when the request carries a progress token.
+- A failed unlock disables the plugin with the resolver's reason
+  (visible in the tool result and `plugin_list`). Broker failures
+  are retried after 60 seconds (max 3 consecutive): fix the cause
+  (e.g. re-enter the YubiKey PIN), then `plugin_reload` after the
+  retry window recovers the plugin without a restart.
+- A caller that cancels mid-unlock does **not** disable the plugin;
+  the next call retries.
+- `plugin_reload` on a cold plugin is a no-op — the reload control
+  command cannot force the unlock ceremony.
+- Auth-providing plugins still load eagerly at startup (domain
+  routing needs them), including their credential decryption.
+- Resources provided by cold plugins's handlers appear only after
+  the plugin starts; some clients fetch `resources/list` only once
+  at startup and may not see them until reconnect. Context-file
+  resources are unaffected.
+- `wtmcp check` reports cold groups without decrypting them; use
+  `wtmcpctl check --decrypt` to opt into the full eager validation
+  (this costs the unlock).
+
 ### Reloading Encrypted Credentials
 
 Credential changes take effect on `plugin_reload` without a server
