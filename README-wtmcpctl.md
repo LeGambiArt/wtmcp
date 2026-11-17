@@ -31,11 +31,19 @@ connecting an AI client.
 ```bash
 wtmcpctl check                         # Check default workdir
 wtmcpctl check --workdir /custom/path  # Check specific workdir
+wtmcpctl check --decrypt               # Eagerly decrypt credential groups
 ```
 
 Output includes: version, workdir path, plugin mode, vault
 password status, env groups, plugin search path (with ok/missing
 status), and discovered plugins with tool counts.
+
+With `plugins.lazy_start: true`, `check` reports encrypted env.d
+groups as "cold" without decrypting them. Pass `--decrypt` to opt
+into full eager validation: every group and credential file is
+decrypted and verified ("decryption ok" / failure reason per
+entry). This may require the vault password unlock — with a
+hardware-token broker, expect the unlock ceremony.
 
 ---
 

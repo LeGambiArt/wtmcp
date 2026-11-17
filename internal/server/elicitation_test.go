@@ -56,10 +56,15 @@ func (m *mockElicitSession) RequestElicitation(_ context.Context, req mcp.Elicit
 
 // mockPlainSession implements ClientSession without elicitation support.
 type mockPlainSession struct {
-	notif chan mcp.JSONRPCNotification
+	notif     chan mcp.JSONRPCNotification
+	sessionID string
 }
 
-func (m *mockPlainSession) SessionID() string { return "plain-test" }
+func newMockPlainSession() *mockPlainSession {
+	return &mockPlainSession{notif: make(chan mcp.JSONRPCNotification, 10), sessionID: "plain-test"}
+}
+
+func (m *mockPlainSession) SessionID() string { return m.sessionID }
 func (m *mockPlainSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
 	if m.notif == nil {
 		m.notif = make(chan mcp.JSONRPCNotification, 10)
