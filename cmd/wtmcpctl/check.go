@@ -10,6 +10,8 @@ import (
 	"github.com/LeGambiArt/wtmcp/internal/plugin"
 )
 
+var checkDecrypt bool
+
 var checkCmd = &cobra.Command{
 	Use:   "check",
 	Short: "Print diagnostic info about config and plugins",
@@ -17,9 +19,15 @@ var checkCmd = &cobra.Command{
 	RunE:  runCtlCheck,
 }
 
+func init() {
+	checkCmd.Flags().BoolVar(&checkDecrypt, "decrypt", false,
+		"decrypt credential groups even with plugins.lazy_start (may require the vault password unlock)")
+}
+
 func runCtlCheck(_ *cobra.Command, _ []string) error {
 	result, err := plugin.Discover(plugin.DiscoveryOptions{
 		WorkdirOverride: globalWorkdir,
+		EagerEnv:        checkDecrypt,
 	})
 	if err != nil {
 		return err

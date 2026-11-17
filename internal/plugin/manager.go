@@ -1255,6 +1255,15 @@ func (m *Manager) disablePlugin(name, reason string) {
 	log.Printf("plugin %s disabled: %s", name, reason)
 }
 
+// SanitizeError redacts filesystem layout and broker details from
+// an error string, the same way disable reasons are sanitized, for
+// LLM-visible output. Used for cold-start failures that did not
+// disable the plugin (e.g. dependency chains), where no sanitized
+// disable reason exists.
+func (m *Manager) SanitizeError(msg string) string {
+	return m.sanitizeReason(msg)
+}
+
 // sanitizeReason strips the workdir and envDir prefixes from paths
 // in error messages to avoid leaking the full filesystem layout
 // (including username) in [DISABLED] stubs visible to the LLM.
@@ -1279,6 +1288,30 @@ func (m *Manager) sanitizeReason(reason string) string {
 	for _, path := range m.cfg.Secrets.VaultIDs {
 		if path != "" {
 			reason = strings.ReplaceAll(reason, path, "<vault-password-file>")
+		}
+	}
+	// The command source's errors embed the tilde-expanded argv and
+	// a broker stderr tail; both would leak the filesystem layout
+	// (including the username) into LLM-visible disable reasons.
+	// Redact every expanded argv element to its basename and drop
+	// the stderr tail — full detail stays in the server log.
+	if len(m.cfg.Secrets.VaultPasswordCommand) > 0 {
+		home, _ := os.UserHomeDir() //nolint:errcheck // redaction is best-effort
+		for _, arg := range m.cfg.Secrets.VaultPasswordCommand {
+			expanded := arg
+			if home != "" {
+				if arg == "~" {
+					expanded = home
+				} else if strings.HasPrefix(arg, "~/") {
+					expanded = filepath.Join(home, strings.TrimPrefix(arg, "~/"))
+				}
+			}
+			if expanded != "" {
+				reason = strings.ReplaceAll(reason, expanded, filepath.Base(expanded))
+			}
+		}
+		if i := strings.Index(reason, "; stderr: "); i >= 0 {
+			reason = reason[:i]
 		}
 	}
 	return reason

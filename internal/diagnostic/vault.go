@@ -100,6 +100,29 @@ func PrintVaultStatus(w io.Writer, result *plugin.DiscoveryResult) {
 	if resolve == nil {
 		return
 	}
+	if result.LazyStart {
+		// Cold groups: decryption is deferred to first use. The
+		// decrypt checks below would resolve the vault password —
+		// costing the unlock ceremony in a diagnostic. `check
+		// --decrypt` opts into the eager validation.
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".env") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(result.EnvDir, entry.Name())) //nolint:gosec // diagnostic path from config
+			if err != nil || secrets.DetectFormat(data) == secrets.FormatPlaintext {
+				continue
+			}
+			group := strings.TrimSuffix(entry.Name(), ".env")
+			_, _ = fmt.Fprintf(w, "  - %s (encrypted, %s, cold — lazy start; decrypts on first use)\n",
+				group, describeVaultFile(data, secrets.DetectFormat(data)))
+		}
+		// Credential files get the same cold listing env.d groups
+		// do: dropping the section entirely made a corrupt file or
+		// a missing keyring entry invisible until first use.
+		printCredentialFileStatusCold(w, cfg)
+		return
+	}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".env") {
 			continue
@@ -240,6 +263,58 @@ func PrintCredentialFileStatus(w io.Writer, cfg *config.Config, resolve func(str
 	}
 }
 
+// printCredentialFileStatusCold lists encrypted credential files as
+// cold, without resolving any password: under lazy start the
+// decrypt checks would cost the unlock ceremony in a diagnostic,
+// but the inventory itself must not vanish — a corrupt file or a
+// missing entry would otherwise be invisible until first use.
+func printCredentialFileStatusCold(w io.Writer, cfg *config.Config) {
+	if cfg.CredentialsDir == "" {
+		return
+	}
+	groups, err := os.ReadDir(cfg.CredentialsDir)
+	if err != nil {
+		return
+	}
+	var found bool
+	for _, group := range groups {
+		if !group.IsDir() {
+			continue
+		}
+		groupDir := filepath.Join(cfg.CredentialsDir, group.Name())
+		files, err := os.ReadDir(groupDir)
+		if err != nil {
+			continue
+		}
+		for _, file := range files {
+			if file.IsDir() {
+				continue
+			}
+			path := filepath.Join(groupDir, file.Name())
+			f, err := os.Open(path) //nolint:gosec // credentials dir from config
+			if err != nil {
+				continue
+			}
+			header := make([]byte, 15)
+			n, readErr := f.Read(header)
+			_ = f.Close()
+			if readErr != nil && n == 0 {
+				_, _ = fmt.Fprintf(w, "  - %s/%s (read error: %v)\n", group.Name(), file.Name(), readErr)
+				continue
+			}
+			if !secrets.IsEncrypted(header[:n]) {
+				continue
+			}
+			if !found {
+				_, _ = fmt.Fprintf(w, "credential files:\n")
+				found = true
+			}
+			_, _ = fmt.Fprintf(w, "  - %s/%s (encrypted, cold — lazy start; decrypts on first use)\n",
+				group.Name(), file.Name())
+		}
+	}
+}
+
 // describeVaultFile returns a human-readable label for an encrypted file.
 func describeVaultFile(data []byte, format secrets.Format) string {
 	switch format {
@@ -261,7 +336,15 @@ func describeVaultFile(data []byte, format secrets.Format) string {
 }
 
 // PrintEnvGroups prints sorted env group names and any errors.
+// Under lazy start the groups are not loaded (no unlock ceremony
+// in a diagnostic), so the inventory is read from the env.d
+// directory instead: an empty list here means cold, not "no
+// credentials configured".
 func PrintEnvGroups(w io.Writer, result *plugin.DiscoveryResult) {
+	if result.LazyStart {
+		printEnvGroupsCold(w, result)
+		return
+	}
 	_, _ = fmt.Fprintf(w, "env groups: %d\n", len(result.EnvGroups))
 	groups := make([]string, 0, len(result.EnvGroups))
 	for g := range result.EnvGroups {
@@ -284,5 +367,33 @@ func PrintEnvGroups(w io.Writer, result *plugin.DiscoveryResult) {
 		for _, g := range errGroups {
 			_, _ = fmt.Fprintf(w, "  - %s: %s\n", g, result.EnvErrors[g])
 		}
+	}
+}
+
+// printEnvGroupsCold lists env.d groups from the directory without
+// loading them: reading file names costs no vault password. An
+// unreadable directory is reported, not swallowed — eager check
+// surfaces the same error, and a silent zero count would read as
+// "no credentials configured".
+func printEnvGroupsCold(w io.Writer, result *plugin.DiscoveryResult) {
+	var groups []string
+	entries, readErr := os.ReadDir(result.EnvDir)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		_, _ = fmt.Fprintf(w, "env groups: error reading env.d: %v\n", readErr)
+	} else if readErr == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".env") {
+				continue
+			}
+			groups = append(groups, strings.TrimSuffix(entry.Name(), ".env"))
+		}
+	}
+	slices.Sort(groups)
+	_, _ = fmt.Fprintf(w, "env groups: %d (cold — lazy start; decrypts on first use)\n", len(groups))
+	for _, g := range groups {
+		_, _ = fmt.Fprintf(w, "  - %s\n", g)
+	}
+	if result.EnvDirError != "" {
+		_, _ = fmt.Fprintf(w, "env.d directory error: %s\n", result.EnvDirError)
 	}
 }

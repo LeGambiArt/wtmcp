@@ -910,3 +910,86 @@ func TestLazyStart_PanicInColdStartIsContained(t *testing.T) {
 		t.Fatal("inflight entry leaked after contained panic")
 	}
 }
+
+func TestLazyStart_SanitizeReasonRedactsCommandSource(t *testing.T) {
+	// Cold-start failures embed the tilde-expanded broker argv and
+	// a stderr tail in the disable reason; both cross to the MCP
+	// client via plugin_list and [DISABLED] stub descriptions.
+	// Client-visible reasons must carry basenames only, no stderr.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	resolve, _ := countingResolver("pw")
+	m, _ := lazyTestManager(t, resolve)
+	m.cfg.Secrets.VaultPasswordCommand = []string{
+		"/usr/local/bin/vault-broker", "decrypt", "~/.config/wtmcp/vault-pass.age",
+	}
+
+	reason := fmt.Sprintf("env group cold: vault password command failed: "+
+		"/usr/local/bin/vault-broker decrypt %s/vault-pass.age: exit status 1; stderr: \"boom\"",
+		filepath.Join(home, ".config/wtmcp"))
+
+	got := m.sanitizeReason(reason)
+	if strings.Contains(got, home) {
+		t.Errorf("reason leaks home paths: %s", got)
+	}
+	if !strings.Contains(got, "vault-broker") {
+		t.Errorf("reason should keep argv[0] basename: %s", got)
+	}
+	if strings.Contains(got, "stderr") || strings.Contains(got, "boom") {
+		t.Errorf("reason must drop the broker stderr tail: %s", got)
+	}
+}
+
+// TestLazyStart_RealBrokerFailureReasonSanitized pins the coupling
+// between runVaultPasswordCommand's error format and sanitizeReason's
+// redaction with a real failing broker: the disable reason must keep
+// the argv[0] basename (actionable) but drop the filesystem path and
+// the broker stderr tail. The server's cold-start failure surface
+// relies on this.
+func TestLazyStart_RealBrokerFailureReasonSanitized(t *testing.T) {
+	dir := t.TempDir()
+	broker := filepath.Join(dir, "vault-broker")
+	if err := os.WriteFile(broker, []byte("#!/bin/sh\necho boom >&2\nexit 3\n"), 0o755); err != nil { //nolint:gosec // test broker must be executable
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Plugins.LazyStart = true
+	cfg.Secrets.VaultPasswordCommand = []string{broker}
+	resolve, closer := config.ResolveVaultPassword(cfg)
+	defer closer.Close() //nolint:errcheck
+
+	envDir := filepath.Join(dir, "env.d")
+	encryptEnvFile(t, envDir, "cold", "pw")
+	m := NewManager(auth.NewRegistry(), proxy.New(nil, cfg.Plugins.MaxMessageSize, cfg.HTTP.Timeout),
+		cache.NewMemoryStore(), cfg, nil, nil, "", dir, envDir,
+		config.EnvLoadOptions{VaultPassword: resolve}, "")
+	createPluginWithManifest(t, dir, "cold-plugin", coldManifest)
+
+	if err := m.Discover([]string{dir}, ""); err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if err := m.LoadAll(context.Background()); err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	m.StartPending(context.Background())
+
+	if err := m.StartCold(context.Background(), "cold-plugin"); err == nil {
+		t.Fatal("cold start must fail with a failing broker")
+	}
+	dp, ok := m.DisabledPlugins()["cold-plugin"]
+	if !ok {
+		t.Fatal("plugin must be disabled after the broker failure")
+	}
+	if !strings.Contains(dp.Reason, "vault-broker") {
+		t.Errorf("reason should keep the argv[0] basename, got: %s", dp.Reason)
+	}
+	if strings.Contains(dp.Reason, dir) {
+		t.Errorf("reason leaks the broker path: %s", dp.Reason)
+	}
+	if strings.Contains(dp.Reason, "stderr") || strings.Contains(dp.Reason, "boom") {
+		t.Errorf("reason leaks the broker stderr tail: %s", dp.Reason)
+	}
+}
