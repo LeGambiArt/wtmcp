@@ -16,23 +16,46 @@ import (
 	"github.com/LeGambiArt/wtmcp/internal/secrets/wtmcpvault"
 )
 
-// VaultPasswordSource returns a human-readable label for how the vault
-// password is configured (file, vault IDs, env var, or not configured).
-func VaultPasswordSource(cfg *config.Config, resolver func(string) ([]byte, error)) string {
+// VaultPasswordSource returns a human-readable label for how the
+// vault password is configured. It inspects the environment and
+// config only, in resolution order, and never invokes the resolver:
+// a command or keyring source may require a hardware token touch or
+// a keyring prompt, and diagnostics must not trigger either. The
+// per-group decrypt checks in PrintVaultStatus are the ground truth
+// for what actually works.
+func VaultPasswordSource(cfg *config.Config) string {
 	switch {
+	case os.Getenv("WTMCP_VAULT_PASSWORD") != "":
+		return "env var (WTMCP_VAULT_PASSWORD)"
+	case os.Getenv("WTMCP_VAULT_PASSWORD_FILE") != "":
+		return fmt.Sprintf("env var file (%s)", os.Getenv("WTMCP_VAULT_PASSWORD_FILE"))
+	case len(cfg.Secrets.VaultPasswordCommand) > 0:
+		return fmt.Sprintf("command (%s)", strings.Join(cfg.Secrets.VaultPasswordCommand, " "))
+	case cfg.Secrets.VaultPasswordKeyring != "":
+		return fmt.Sprintf("keyring (%s/%s)", config.VaultKeyringService, cfg.Secrets.VaultPasswordKeyring)
 	case cfg.Secrets.VaultPasswordFile != "":
 		return fmt.Sprintf("file (%s)", cfg.Secrets.VaultPasswordFile)
 	case len(cfg.Secrets.VaultIDs) > 0:
-		return "vault IDs" //nolint:gosec // status label, not a credential
+		return "vault IDs"
 	default:
-		if resolver != nil {
-			if pw, err := resolver(""); err == nil {
-				vault.ZeroBytes(pw)
-				return "env var" //nolint:gosec // status label, not a credential
-			}
+		return "not configured"
+	}
+}
+
+// effectiveVaultPasswordSource labels the source that actually
+// answered, when the resolver already consumed one in this process.
+// The resolver records it on first successful resolve because env
+// sources unset their variables on read — a labeler that only
+// re-reads the environment would report "not configured" (or the
+// next source down) right above "decryption ok" lines. Still
+// read-only: never resolves.
+func effectiveVaultPasswordSource(cfg *config.Config, closer *config.VaultPasswordCloser) string {
+	if closer != nil {
+		if src := closer.Source(); src != "" {
+			return src + " (consumed)"
 		}
 	}
-	return "not configured"
+	return VaultPasswordSource(cfg)
 }
 
 // PrintVaultStatus reports vault password configuration and per-group
@@ -40,7 +63,8 @@ func VaultPasswordSource(cfg *config.Config, resolver func(string) ([]byte, erro
 func PrintVaultStatus(w io.Writer, result *plugin.DiscoveryResult) {
 	cfg := result.Config
 
-	_, _ = fmt.Fprintf(w, "vault password: %s\n", VaultPasswordSource(cfg, result.VaultResolver))
+	_, _ = fmt.Fprintf(w, "vault password: %s\n",
+		effectiveVaultPasswordSource(cfg, result.VaultCloser))
 
 	if len(cfg.Secrets.VaultIDs) > 0 {
 		_, _ = fmt.Fprintf(w, "vault IDs: %d configured\n", len(cfg.Secrets.VaultIDs))
@@ -78,9 +102,10 @@ func PrintVaultStatus(w io.Writer, result *plugin.DiscoveryResult) {
 
 		vaultInfo := describeVaultFile(data, format)
 
-		password, err := resolve("")
+		password, err := resolve(secrets.VaultIDFromData(data))
 		if err != nil {
-			_, _ = fmt.Fprintf(w, "  - %s (encrypted, %s, no password)\n", group, vaultInfo)
+			_, _ = fmt.Fprintf(w, "  - %s (encrypted, %s, password source failed: %s)\n",
+				group, vaultInfo, firstLine(err.Error()))
 			continue
 		}
 
@@ -95,18 +120,30 @@ func PrintVaultStatus(w io.Writer, result *plugin.DiscoveryResult) {
 		vault.ZeroBytes(password)
 		vault.ZeroBytes(plaintext)
 		if decryptErr != nil {
-			_, _ = fmt.Fprintf(w, "  - %s (encrypted, %s, decryption failed)\n", group, vaultInfo)
+			// The source hint turns "encrypted with one password,
+			// served another" into a two-line diagnosis.
+			_, _ = fmt.Fprintf(w, "  - %s (encrypted, %s, decryption failed; password source: %s)\n",
+				group, vaultInfo, effectiveVaultPasswordSource(cfg, result.VaultCloser))
 		} else {
 			_, _ = fmt.Fprintf(w, "  - %s (encrypted, %s, decryption ok)\n", group, vaultInfo)
 		}
 	}
 
-	PrintCredentialFileStatus(w, cfg, resolve)
+	PrintCredentialFileStatus(w, cfg, resolve, result.VaultCloser)
+}
+
+// firstLine truncates a multi-line message to its first line so
+// per-group diagnostic lines stay scannable.
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
 }
 
 // PrintCredentialFileStatus reports vault-encrypted credential files
 // in credentials/<group>/ directories.
-func PrintCredentialFileStatus(w io.Writer, cfg *config.Config, resolve func(string) ([]byte, error)) {
+func PrintCredentialFileStatus(w io.Writer, cfg *config.Config, resolve func(string) ([]byte, error), closer *config.VaultPasswordCloser) {
 	if cfg.CredentialsDir == "" {
 		return
 	}
@@ -159,9 +196,10 @@ func PrintCredentialFileStatus(w io.Writer, cfg *config.Config, resolve func(str
 			format := secrets.DetectFormat(data)
 			vaultInfo := describeVaultFile(data, format)
 
-			password, err := resolve("")
+			password, err := resolve(secrets.VaultIDFromData(data))
 			if err != nil {
-				_, _ = fmt.Fprintf(w, "  - %s/%s (encrypted, %s, no password)\n", group.Name(), file.Name(), vaultInfo)
+				_, _ = fmt.Fprintf(w, "  - %s/%s (encrypted, %s, password source failed: %s)\n",
+					group.Name(), file.Name(), vaultInfo, firstLine(err.Error()))
 				continue
 			}
 
@@ -176,7 +214,8 @@ func PrintCredentialFileStatus(w io.Writer, cfg *config.Config, resolve func(str
 			vault.ZeroBytes(password)
 			vault.ZeroBytes(plaintext)
 			if decryptErr != nil {
-				_, _ = fmt.Fprintf(w, "  - %s/%s (encrypted, %s, decryption failed)\n", group.Name(), file.Name(), vaultInfo)
+				_, _ = fmt.Fprintf(w, "  - %s/%s (encrypted, %s, decryption failed; password source: %s)\n",
+					group.Name(), file.Name(), vaultInfo, effectiveVaultPasswordSource(cfg, closer))
 			} else {
 				_, _ = fmt.Fprintf(w, "  - %s/%s (encrypted, %s, decryption ok)\n", group.Name(), file.Name(), vaultInfo)
 			}
