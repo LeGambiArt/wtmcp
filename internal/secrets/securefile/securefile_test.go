@@ -240,3 +240,75 @@ func TestTrackerClosePluginThenCloseAll(t *testing.T) {
 	tracker.ClosePlugin("my-plugin")
 	tracker.CloseAll()
 }
+
+// TestTrackerLateTrackAfterCloseAllIsLatched pins the shutdown latch:
+// after CloseAll, a late TrackForPlugin (a cold-start flight whose
+// vault unlock outlived the shutdown join) closes the file
+// immediately instead of registering a decrypted credential nothing
+// will ever sweep again. Without the latch the late file stays
+// readable AND registered — both assertions fail on unfixed code.
+func TestTrackerLateTrackAfterCloseAllIsLatched(t *testing.T) {
+	tracker := NewTracker()
+
+	sfEarly, err := Create("early")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sfEarly.Write([]byte("early-credential")); err != nil {
+		t.Fatal(err)
+	}
+	tracker.TrackForPlugin("p", sfEarly)
+	tracker.CloseAll()
+	if _, err := os.ReadFile(sfEarly.Path()); err == nil { //nolint:gosec // oracle: closed path must be unreadable
+		t.Error("CloseAll must close the early file")
+	}
+
+	sfLate, err := CreateCloexec("late")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sfLate.Write([]byte("late-credential")); err != nil {
+		t.Fatal(err)
+	}
+	tracker.TrackForPlugin("p", sfLate) // the late flight's register
+
+	if _, err := os.ReadFile(sfLate.Path()); err == nil { //nolint:gosec // oracle: latched file must be closed
+		t.Error("late-tracked file after CloseAll must be closed immediately (closed latch)")
+	}
+	if got := tracker.TrackedCountFor("p"); got != 0 {
+		t.Errorf("late track must not register for a sweep that already ran; got %d entries", got)
+	}
+
+	// Later sweeps stay no-ops on the latched tracker.
+	tracker.ClosePlugin("p")
+	tracker.CloseAll()
+}
+
+// TestTrackerLateTrackDirAfterCloseAllIsLatched mirrors the
+// TrackForPlugin latch test for the directory half: a late flight
+// registering its shadow-credentials dir after CloseAll gets the
+// dir removed immediately instead of registering a temp dir nothing
+// will ever sweep.
+func TestTrackerLateTrackDirAfterCloseAllIsLatched(t *testing.T) {
+	tracker := NewTracker()
+
+	earlyDir := t.TempDir()
+	tracker.TrackDirForPlugin("p", earlyDir)
+	tracker.CloseAll()
+
+	lateDir := t.TempDir()
+	tracker.TrackDirForPlugin("p", lateDir) // the late flight's register
+
+	if _, err := os.Stat(lateDir); !os.IsNotExist(err) {
+		t.Errorf("late-tracked dir after CloseAll must be removed immediately (closed latch), stat err: %v", err)
+	}
+	// The registration must not linger either: a second CloseAll
+	// would RemoveAll it again, but the map entry itself is the
+	// leak signal.
+	tracker.mu.Lock()
+	_, registered := tracker.dirs["p"]
+	tracker.mu.Unlock()
+	if registered {
+		t.Error("late track must not register the dir for a sweep that already ran")
+	}
+}

@@ -184,9 +184,17 @@ func run(forceStdio bool) error {
 	defer func() { _ = vaultCloser.Close() }()
 
 	// Construct VaultDecryptor for both $ANSIBLE_VAULT and $WTMCP_VAULT.
+	// decryptorCtx bounds pinentry prompts: TLS credential prep in a
+	// cold-start flight can park on a pinentry dialog no one answers
+	// during shutdown. The cleanup goroutine cancels it at signal
+	// time (before ShutdownAll joins in-flight flights); this defer
+	// is the backstop when run() returns without reaching it.
+	decryptorCtx, decryptorCancel := context.WithCancel(context.Background())
+	defer decryptorCancel()
 	decryptor, err := secrets.NewMultiDecryptor(secrets.MultiDecryptorConfig{
 		AnsibleResolver: vaultResolver,
 		UsePinentry:     true,
+		ShutdownCtx:     decryptorCtx,
 	})
 	if err != nil {
 		log.Printf("WARNING: vault decryptor unavailable: %v", err)
@@ -202,17 +210,58 @@ func run(forceStdio bool) error {
 		VaultPassword: vaultResolver,
 		Decryptor:     decryptor,
 	}
-	envResult, err := config.LoadEnvGroups(envDir, envOpts)
-	if err != nil {
-		return fmt.Errorf("load env: %w", err)
+
+	// Signal handling must exist before the first decrypt that can
+	// park on a child: the broker exec runs in its own process group
+	// (Setpgid), so a SIGTERM that reaches wtmcp BEFORE this point
+	// kills it with the default disposition — the Close() defers
+	// below never run, the broker never sees the signal, and it
+	// stays parked on the hardware-token prompt until its timeout,
+	// burning a retry strike for the next process. The watcher
+	// cancels the resolver so the eager LoadEnvGroups below unwinds
+	// promptly; returning ctx.Err() afterward lets the defers reap
+	// the broker.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		vaultCloser.Cancel()
+		decryptorCancel()
+	}()
+	// With lazy start, no bulk env.d decryption: groups load
+	// per-plugin on first use (Manager.StartCold), so startup never
+	// costs the vault unlock ceremony for plugins the session may
+	// not use.
+	var envGroups config.EnvGroups
+	var envErrors map[string]string
+	var envDirError string
+	if cfg.Plugins.LazyStart {
+		envGroups = make(config.EnvGroups)
+		envErrors = make(map[string]string)
+	} else {
+		envResult, err := config.LoadEnvGroups(envDir, envOpts)
+		if err != nil {
+			return fmt.Errorf("load env: %w", err)
+		}
+		envGroups = envResult.Groups
+		envErrors = envResult.Errors
+		envDirError = envResult.DirError
+		if envResult.DirError != "" {
+			msg := fmt.Sprintf("WARNING: env.d directory error, all credential plugins disabled: %s", envResult.DirError)
+			log.Println(msg)
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		for group, msg := range envResult.Errors {
+			log.Printf("WARNING: env group %s disabled: %s", group, msg)
+		}
 	}
-	if envResult.DirError != "" {
-		msg := fmt.Sprintf("WARNING: env.d directory error, all credential plugins disabled: %s", envResult.DirError)
-		log.Println(msg)
-		fmt.Fprintln(os.Stderr, msg)
-	}
-	for group, msg := range envResult.Errors {
-		log.Printf("WARNING: env group %s disabled: %s", group, msg)
+
+	// A signal during the eager unlock must not continue building
+	// the server: return the cancellation so the deferred Close()
+	// calls reap the broker instead of leaving it parked on the
+	// hardware-token prompt.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// CLI flag escalates to read-only (one-way: cannot disable via CLI
@@ -220,9 +269,6 @@ func run(forceStdio bool) error {
 	if readOnly {
 		cfg.ReadOnly = true
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	authReg := auth.NewRegistry()
 
@@ -294,8 +340,23 @@ func run(forceStdio bool) error {
 		}
 	}
 
-	mgr := plugin.NewManager(authReg, httpProxy, cacheStore, cfg, envResult.Groups, envResult.Errors, envResult.DirError, wd, envDir, envOpts, sessionDir, mgrOpts)
+	mgr := plugin.NewManager(authReg, httpProxy, cacheStore, cfg, envGroups, envErrors, envDirError, wd, envDir, envOpts, sessionDir, mgrOpts)
 	mgr.SetSandbox(sbMgr)
+
+	// Startup window: the cleanup goroutine below needs the watcher
+	// and cache store, which do not exist yet. A signal during the
+	// startup vault unlocks (auth-provider credential groups, eager
+	// TLS/OAuth2 prep) must still unwind the decrypt dependencies
+	// immediately — the broker/keyring/pinentry waits are bounded by
+	// these cancels, not by LoadAll's context — and flip the manager
+	// flag so the LoadAll guards fire. All three calls are idempotent;
+	// the later goroutine repeats them alongside its own work.
+	go func() {
+		<-ctx.Done()
+		mgr.BeginShutdown()
+		vaultCloser.Cancel()
+		decryptorCancel()
+	}()
 
 	if err := mgr.Discover(cfg.PluginDirs, cfg.UserPluginDir); err != nil {
 		return fmt.Errorf("plugin discovery: %w", err)
@@ -442,16 +503,23 @@ func run(forceStdio bool) error {
 	go func() {
 		defer close(cleanupDone)
 		<-ctx.Done()
-		// Cancel the vault resolver BEFORE joining the watcher: a
-		// control reload parked behind a broker-blocked cold start
-		// holds the manager locks Stop() waits on, and the cancel is
-		// what unwinds the blocked resolve (broker exec kill, keyring
-		// read select) so the reload can finish and Stop() return.
-		// This unwinds the resolver-owned sources only; the pinentry
-		// prompt chain is bounded by the decryptor's own context.
-		// Close() after serveAndWait still does the full teardown
-		// (joining execs, zeroing caches); the cancel is idempotent.
+		// Flag shutdown BEFORE cancelling the decrypt dependencies:
+		// a start or reload unwound by the cancels must bail at its
+		// re-checks (ErrShuttingDown), not fail attribution with
+		// "context canceled" while the flag is still unset — the
+		// disable records would reach the operator through control
+		// results and the audit log while the server still serves.
+		mgr.BeginShutdown()
+		// Cancel the vault resolver and the decryptor BEFORE joining
+		// the watcher: a control reload parked behind a broker-blocked
+		// cold start holds the manager locks Stop() waits on, and the
+		// cancels are what unwind the blocked resolves (broker exec
+		// kill, keyring read select, pinentry prompt kill) so the
+		// reload can finish and Stop() return. Close() after
+		// serveAndWait still does the full teardown (joining execs,
+		// zeroing caches); both cancels are idempotent.
 		vaultCloser.Cancel()
+		decryptorCancel()
 		controlWatcher.Stop()
 		cacheStore.Close() //nolint:errcheck,gosec // best-effort on shutdown
 	}()

@@ -52,15 +52,36 @@ func Available() bool {
 	return err == nil
 }
 
+// defaultPromptTimeout is the live prompt deadline. It starts at
+// DefaultTimeout; only SetDefaultTimeoutForTest may change it, so
+// importers cannot widen or narrow the process-wide budget at
+// runtime.
+var defaultPromptTimeout = DefaultTimeout
+
 // DefaultTimeout is the maximum time GetPassword will wait for the
 // user to enter a password. Callers can override via GetPasswordContext.
 const DefaultTimeout = 5 * time.Minute
+
+// PromptTimeout reports the live prompt deadline (DefaultTimeout
+// unless a test shortened it). The read path for the deadline so
+// the exported constant stays constant.
+func PromptTimeout() time.Duration { return defaultPromptTimeout }
+
+// SetDefaultTimeoutForTest shortens the prompt deadline and returns
+// a restore func. The timeout-is-terminal contract needs a real
+// deadline to elapse, which the five-minute default makes
+// impractical to wait for; production code never calls this.
+func SetDefaultTimeoutForTest(d time.Duration) (restore func()) {
+	prev := defaultPromptTimeout
+	defaultPromptTimeout = d
+	return func() { defaultPromptTimeout = prev }
+}
 
 // GetPassword prompts the user for a password using DefaultTimeout.
 // The prompt is the short label shown next to the input field. The
 // description provides additional context.
 func (c *Client) GetPassword(prompt, description string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), PromptTimeout())
 	defer cancel()
 	return c.GetPasswordContext(ctx, prompt, description)
 }
@@ -99,6 +120,14 @@ func (c *Client) GetPasswordContext(ctx context.Context, prompt, description str
 		return r.password, r.err
 	case <-ctx.Done():
 		_ = c.cmd.Process.Kill()
+		// Join the abandoned getpin goroutine before returning: it
+		// unblocks when the killed process closes the pipe, and until
+		// then it races the next prompt on the shared bufio.Reader
+		// (torn Assuan lines, spurious errors). Zero whatever password
+		// the abandoned prompt produced — the channel buffer must not
+		// anchor the secret.
+		r := <-ch
+		zeroBytes(r.password)
 		return nil, fmt.Errorf("pinentry: %w", ctx.Err())
 	}
 }

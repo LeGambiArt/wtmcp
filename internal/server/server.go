@@ -664,7 +664,7 @@ func registerManagementTools(deps *serverDeps) {
 	// plugin_list: list all plugins and their status
 	srv.AddTool(
 		mcp.NewTool("plugin_list",
-			mcp.WithDescription("List all plugins and their status (loaded, disabled)"),
+			mcp.WithDescription("List all plugins and their status (loaded, cold, disabled)"),
 		),
 		func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			var plugins []map[string]any
@@ -706,6 +706,20 @@ func registerManagementTools(deps *serverDeps) {
 						"reason":           auditor.ScrubErrorText(dp.Reason),
 						"credential_group": manifest.CredentialGroup,
 						"tools":            total,
+					})
+					continue
+				}
+
+				if mgr.IsCold(name) {
+					plugins = append(plugins, map[string]any{
+						"name":        name,
+						"status":      "cold",
+						"version":     manifest.Version,
+						"description": manifest.Description,
+						"execution":   manifest.Execution,
+						"tools":       total,
+						"primary":     primaryCount,
+						"deferred":    deferredCount,
 					})
 					continue
 				}
@@ -759,6 +773,17 @@ func registerManagementTools(deps *serverDeps) {
 					return frameErrorResult(fmt.Sprintf("invalid plugin name: %v", err)), nil
 				}
 				if err := ReloadPlugin(ctx, srv, mgr, cfg, name, index, collector, auditor, rateLimiter, framer, toolOwners); err != nil {
+					// Cold-plugin reloads are a deliberate no-op, not
+					// failures: reply with what actually happened —
+					// an affirmative "reloaded" here would steer the
+					// model away from the first tool call that
+					// actually starts the plugin.
+					if errors.Is(err, plugin.ErrPluginCold) {
+						return sanitizedTextResult(fmt.Sprintf("plugin %s is cold (lazy start); nothing to reload", name)), nil
+					}
+					if errors.Is(err, plugin.ErrPluginStarting) {
+						return sanitizedTextResult(fmt.Sprintf("plugin %s is still starting, try again shortly", name)), nil
+					}
 					errText := auditor.ScrubErrorText(err.Error())
 					return frameErrorResult(errText), nil
 				}

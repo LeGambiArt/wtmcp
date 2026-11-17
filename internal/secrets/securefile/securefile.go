@@ -64,9 +64,10 @@ func (f *SecureFile) Close() error {
 // Tracker manages a collection of SecureFiles with per-plugin
 // tracking. Thread-safe.
 type Tracker struct {
-	mu    sync.Mutex
-	files map[string][]*SecureFile // plugin name → files
-	dirs  map[string]string        // plugin name → shadow dir
+	mu     sync.Mutex
+	files  map[string][]*SecureFile // plugin name → files
+	dirs   map[string]string        // plugin name → shadow dir
+	closed bool                     // latched by CloseAll
 }
 
 // NewTracker creates a new securefile Tracker.
@@ -78,17 +79,41 @@ func NewTracker() *Tracker {
 }
 
 // TrackForPlugin adds a SecureFile to the tracker under the given
-// plugin name.
+// plugin name. After CloseAll, the tracker is latched: a late
+// register (a cold-start flight resolving past the shutdown join)
+// closes the file immediately instead of registering a decrypted
+// credential nothing will ever sweep again.
 func (t *Tracker) TrackForPlugin(name string, f *SecureFile) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closed {
+		_ = f.Close()
+		return
+	}
 	t.files[name] = append(t.files[name], f)
 }
 
+// TrackedCountFor reports how many SecureFiles are currently
+// registered for the named plugin. Test seam: shutdown tests assert
+// a late flight's credential is latched closed rather than registered
+// for a sweep that already ran.
+func (t *Tracker) TrackedCountFor(name string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.files[name])
+}
+
 // TrackDirForPlugin records a shadow directory path for cleanup.
+// Latched like TrackForPlugin: after CloseAll, a late flight's
+// directory is removed immediately instead of registering a temp
+// dir nothing will ever sweep.
 func (t *Tracker) TrackDirForPlugin(name, dir string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closed {
+		_ = os.RemoveAll(dir)
+		return
+	}
 	t.dirs[name] = dir
 }
 
@@ -119,6 +144,7 @@ func (t *Tracker) CloseAll() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	t.closed = true
 	for _, files := range t.files {
 		for _, f := range files {
 			_ = f.Close()
