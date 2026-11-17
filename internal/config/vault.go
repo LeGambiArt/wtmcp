@@ -18,13 +18,16 @@ import (
 // VaultPasswordFile field points to a file containing the default
 // vault password. VaultPasswordCommand is an argv array whose stdout
 // is the default vault password, letting the password come from a
-// broker (an age/YubiKey secret broker, systemd-creds, pass, ...) instead of a cleartext
-// file. VaultIDs maps vault ID labels to password files for
-// multi-password support (Ansible Vault 1.2).
+// broker (an age/YubiKey secret broker, systemd-creds, pass, ...)
+// instead of a cleartext file. VaultPasswordKeyring names a keyring
+// entry holding the default vault password. VaultIDs maps vault ID
+// labels to password files for multi-password support (Ansible
+// Vault 1.2).
 type SecretsConfig struct {
 	VaultPasswordFile           string            `yaml:"vault_password_file"`
 	VaultPasswordCommand        []string          `yaml:"vault_password_command"`
 	VaultPasswordCommandTimeout time.Duration     `yaml:"vault_password_command_timeout"`
+	VaultPasswordKeyring        string            `yaml:"vault_password_keyring"`
 	VaultIDs                    map[string]string `yaml:"vault_ids"`
 }
 
@@ -309,6 +312,26 @@ func (r *vaultResolver) resolve(vaultID string) ([]byte, error) {
 		return password, err
 	}
 
+	if r.cfg.Secrets.VaultPasswordKeyring != "" {
+		key := r.cfg.Secrets.VaultPasswordKeyring
+		// Outside the mutex: the keyring read is re-read per call
+		// (no cache) and a hung Secret Service daemon must not
+		// block concurrent resolutions.
+		r.mu.Unlock()
+		password, err := readVaultPasswordKeyring(key)
+		if err == nil {
+			// Label under the mutex: this branch has no single-flight,
+			// so a concurrent resolver's locked write lands inside the
+			// unlocked-read window above (data race without the lock).
+			r.mu.Lock()
+			if r.source == "" {
+				r.source = "keyring"
+			}
+			r.mu.Unlock()
+		}
+		return password, err
+	}
+
 	if r.cfg.Secrets.VaultPasswordFile != "" {
 		password, err := ReadPasswordFile(r.cfg.Secrets.VaultPasswordFile)
 		if err == nil && r.source == "" {
@@ -320,7 +343,8 @@ func (r *vaultResolver) resolve(vaultID string) ([]byte, error) {
 
 	r.mu.Unlock()
 	return nil, fmt.Errorf("no vault password configured — set WTMCP_VAULT_PASSWORD, " +
-		"secrets.vault_password_command, or secrets.vault_password_file in config.yaml")
+		"secrets.vault_password_command, secrets.vault_password_keyring, " +
+		"or secrets.vault_password_file in config.yaml")
 }
 
 // resolveNamedVaultIDLocked tries per-ID sources before falling back
