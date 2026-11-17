@@ -343,8 +343,8 @@ func (r *vaultResolver) resolve(vaultID string) ([]byte, error) {
 
 	r.mu.Unlock()
 	return nil, fmt.Errorf("no vault password configured — set WTMCP_VAULT_PASSWORD, " +
-		"secrets.vault_password_command, secrets.vault_password_keyring, " +
-		"or secrets.vault_password_file in config.yaml")
+		"WTMCP_VAULT_PASSWORD_FILE, secrets.vault_password_command, " +
+		"secrets.vault_password_keyring, or secrets.vault_password_file in config.yaml")
 }
 
 // resolveNamedVaultIDLocked tries per-ID sources before falling back

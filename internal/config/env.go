@@ -232,7 +232,8 @@ func decryptWithDecryptor(data []byte, group string, d secrets.VaultDecryptor) (
 func decryptAndParse(data []byte, opts EnvLoadOptions) (map[string]string, error) {
 	if opts.VaultPassword == nil {
 		return nil, fmt.Errorf("encrypted file but no vault password configured — " +
-			"set WTMCP_VAULT_PASSWORD or secrets.vault_password_file in config.yaml")
+			"set WTMCP_VAULT_PASSWORD, WTMCP_VAULT_PASSWORD_FILE, secrets.vault_password_command, " +
+			"secrets.vault_password_keyring, or secrets.vault_password_file in config.yaml")
 	}
 
 	lines := strings.SplitN(string(data), "\n", 2)
