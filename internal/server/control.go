@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -160,8 +161,18 @@ func (w *ControlWatcher) processCommand(filename string) {
 		case "all", "":
 			result["status"] = "success"
 			var reloaded []string
+			var skipped []string
 			for name := range w.mgr.Manifests() {
 				if err := ReloadPlugin(ctx, w.srv, w.mgr, w.cfg, name, w.index, w.collector, w.auditor, w.rateLimiter, w.framer, w.toolOwners); err != nil {
+					// Cold plugins are a deliberate no-op under lazy
+					// start, not reload failures: counting them as
+					// errors would degrade every `reload all` to
+					// partial while any plugin is still cold.
+					if errors.Is(err, plugin.ErrPluginCold) || errors.Is(err, plugin.ErrPluginStarting) {
+						skipped = append(skipped, name)
+						w.auditor.ControlAction(ctx, "reload", name, "skipped", "cold")
+						continue
+					}
 					result["status"] = "partial"
 					result["error"] = fmt.Sprintf("failed to reload %s: %v", name, err)
 					w.auditor.ControlAction(ctx, "reload", name, "error", err.Error())
@@ -171,6 +182,9 @@ func (w *ControlWatcher) processCommand(filename string) {
 				}
 			}
 			result["reloaded"] = reloaded
+			if len(skipped) > 0 {
+				result["skipped"] = skipped
+			}
 		default:
 			if err := plugin.ValidatePluginName(pluginName); err != nil {
 				result["status"] = "error"
@@ -178,6 +192,13 @@ func (w *ControlWatcher) processCommand(filename string) {
 				break
 			}
 			if err := ReloadPlugin(ctx, w.srv, w.mgr, w.cfg, pluginName, w.index, w.collector, w.auditor, w.rateLimiter, w.framer, w.toolOwners); err != nil {
+				if errors.Is(err, plugin.ErrPluginCold) || errors.Is(err, plugin.ErrPluginStarting) {
+					result["status"] = "success"
+					result["plugin"] = pluginName
+					result["note"] = "plugin is cold (lazy start); nothing to reload"
+					w.auditor.ControlAction(ctx, "reload", pluginName, "skipped", "cold")
+					break
+				}
 				result["status"] = "error"
 				result["error"] = err.Error()
 				w.auditor.ControlAction(ctx, "reload", pluginName, "error", err.Error())

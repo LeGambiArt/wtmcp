@@ -491,6 +491,21 @@ func registerManagementTools(deps *serverDeps) {
 						deferredCount++
 					}
 				}
+
+				if mgr.IsCold(name) {
+					plugins = append(plugins, map[string]any{
+						"name":        name,
+						"status":      "cold",
+						"version":     manifest.Version,
+						"description": manifest.Description,
+						"execution":   manifest.Execution,
+						"tools":       len(manifest.Tools),
+						"primary":     primaryCount,
+						"deferred":    deferredCount,
+					})
+					continue
+				}
+
 				plugins = append(plugins, map[string]any{
 					"name":        name,
 					"version":     manifest.Version,
@@ -532,6 +547,17 @@ func registerManagementTools(deps *serverDeps) {
 					return frameErrorResult(fmt.Sprintf("invalid plugin name: %v", err)), nil
 				}
 				if err := ReloadPlugin(ctx, srv, mgr, cfg, name, index, collector, auditor, rateLimiter, framer, toolOwners); err != nil {
+					// Cold-plugin reloads are a deliberate no-op, not
+					// failures: reply with what actually happened —
+					// an affirmative "reloaded" here would steer the
+					// model away from the first tool call that
+					// actually starts the plugin.
+					if errors.Is(err, plugin.ErrPluginCold) {
+						return sanitizedTextResult(fmt.Sprintf("plugin %s is cold (lazy start); nothing to reload", name)), nil
+					}
+					if errors.Is(err, plugin.ErrPluginStarting) {
+						return sanitizedTextResult(fmt.Sprintf("plugin %s is still starting, try again shortly", name)), nil
+					}
 					errText := auditor.ScrubErrorText(err.Error())
 					return frameErrorResult(errText), nil
 				}

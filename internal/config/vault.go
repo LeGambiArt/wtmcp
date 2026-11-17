@@ -59,6 +59,18 @@ const vaultCommandTransientMax = 3
 // it exists so a wedged broker can never hang shutdown.
 const vaultCommandCloseJoinTimeout = 10 * time.Second
 
+// SetVaultClockForTest replaces the resolver's clock and returns a
+// restore func. Tests use it to cross the retry-window seam end to
+// end: a plugin disabled by a transient vault failure must revive
+// on reload once the window passes, which the config package's own
+// fake-clock tests cannot pin. Not synchronized — test suites that
+// use it are serialized.
+func SetVaultClockForTest(f func() time.Time) (restore func()) {
+	prev := vaultNow
+	vaultNow = f
+	return func() { vaultNow = prev }
+}
+
 // vaultNow is the clock for transient-expiry decisions; a var so
 // tests advance time without sleeping. Not synchronized — the
 // config package's tests are already serialized by their global

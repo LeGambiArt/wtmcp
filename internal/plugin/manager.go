@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -60,13 +61,22 @@ type Manager struct {
 	vaultPassword  func(vaultID string) ([]byte, error)
 	secureTracker  *securefile.Tracker
 	authReg        *auth.Registry
-	proxy          *proxy.Proxy
-	cache          cache.Store
-	cfg            *config.Config
-	sbMgr          *sandbox.Manager
-	svcHandler     *serviceHandlerImpl
-	loadDone       chan struct{} // closed when LoadAll completes
-	pending        [][]string    // prepared plugin levels awaiting Start
+
+	// Lazy-start state (cold plugins). Cold starts run under
+	// coldCtx — manager-owned, cancelled by ShutdownAll — so a
+	// caller giving up mid-unlock never poisons the start.
+	coldMu       sync.Mutex
+	coldInflight map[string]*coldFlight
+	shuttingDown bool
+	coldCtx      context.Context
+	coldCancel   context.CancelFunc
+	proxy        *proxy.Proxy
+	cache        cache.Store
+	cfg          *config.Config
+	sbMgr        *sandbox.Manager
+	svcHandler   *serviceHandlerImpl
+	loadDone     chan struct{} // closed when LoadAll completes
+	pending      [][]string    // prepared plugin levels awaiting Start
 
 	// credentialService, if non-nil, resolves credentials from
 	// keyring/env.d/envvar with migration-awareness. Initialized
@@ -137,7 +147,9 @@ func NewManager(authReg *auth.Registry, p *proxy.Proxy, c cache.Store, cfg *conf
 		cfg:            cfg,
 		svcHandler:     &serviceHandlerImpl{proxy: p, cache: c},
 		loadDone:       make(chan struct{}),
+		coldInflight:   make(map[string]*coldFlight),
 	}
+	m.coldCtx, m.coldCancel = context.WithCancel(context.Background())
 
 	if len(opts) > 0 {
 		m.credentialService = opts[0].CredentialService
@@ -293,13 +305,43 @@ func (m *Manager) LoadAll(ctx context.Context) error {
 	}
 
 	// Pass 1: load auth-providing plugins fully (fast, typically 0-1).
+	// With lazy start they stay eager (domain routing and auth
+	// bindings are needed up front), including their credential
+	// group decryption — an unlock at startup for auth providers is
+	// the documented trade-off.
+	lazy := m.lazy()
 	for _, name := range sorted {
 		manifest := m.manifests[name]
 		if manifest.ProvidesAuth() {
+			if manifest.CredentialGroup != "" {
+				if lazy {
+					if err := m.ensureEnvGroup(manifest.CredentialGroup); err != nil {
+						log.Printf("failed to load env for auth provider %s: %v", name, err)
+						m.disablePlugin(name, err.Error())
+						continue
+					}
+				} else if !m.authEnvFailClosed(name, manifest) {
+					// Fail-closed parity with the lazy branch: an
+					// auth provider whose credential group failed to
+					// decrypt must be disabled with the reason, not
+					// started credential-less — its auth bindings
+					// would silently fail at use time.
+					continue
+				}
+			}
 			if err := m.Load(ctx, name); err != nil {
 				log.Printf("failed to load auth provider %s: %v", name, err)
 			}
 		}
+	}
+
+	// Lazy start: everything else stays cold — manifest only, no
+	// handle, no decrypted env, no process. First tool call starts
+	// the plugin (see StartCold). Dependency cycles were already
+	// disabled by the topological sort above.
+	if lazy {
+		m.logColdSummary()
+		return nil
 	}
 
 	// Pass 2: filter disabled plugins, prepare remaining.
@@ -488,6 +530,13 @@ func (m *Manager) Load(ctx context.Context, name string) error {
 	if handle.manifest.Execution == "persistent" {
 		if err := handle.Start(ctx); err != nil {
 			m.proxy.UnregisterPlugin(name)
+			if m.isShuttingDown() {
+				// The start context was cancelled by ShutdownAll
+				// mid-init; the failure is a shutdown artifact, not a
+				// plugin defect. Undo the registrations and abort.
+				m.abortLoad(name, handle)
+				return ErrShuttingDown
+			}
 			return err
 		}
 	}
@@ -503,7 +552,17 @@ func (m *Manager) Load(ctx context.Context, name string) error {
 		return err
 	}
 
+	// The check and the insert are one critical section: ShutdownAll
+	// sets the flag and snapshots handles under the same mutex, so a
+	// Load either completes before the snapshot (and is stopped by
+	// it) or aborts here — never a live handle inserted after the
+	// snapshot left it orphaned.
 	m.handlesMu.Lock()
+	if m.shuttingDown {
+		m.handlesMu.Unlock()
+		m.abortLoad(name, handle)
+		return ErrShuttingDown
+	}
 	m.handles[name] = handle
 	// A successful (re)load supersedes any earlier failure record;
 	// otherwise tool registration keeps picking the [DISABLED] stubs
@@ -513,6 +572,30 @@ func (m *Manager) Load(ctx context.Context, name string) error {
 	log.Printf("loaded plugin %s (v%s, %s, %s)", name,
 		handle.manifest.Version, handle.manifest.Execution, time.Since(start).Round(time.Millisecond))
 	return nil
+}
+
+// isShuttingDown reports whether ShutdownAll has begun.
+func (m *Manager) isShuttingDown() bool {
+	m.handlesMu.RLock()
+	defer m.handlesMu.RUnlock()
+	return m.shuttingDown
+}
+
+// abortLoad undoes a Load that raced ShutdownAll: unregisters
+// proxy state, file I/O directories, and securefiles, and stops the
+// process if one was started. Mirrors disablePlugin's cleanup minus
+// the disable entry — shutdown is a process-lifecycle event, not a
+// plugin defect. Caller must NOT hold handlesMu.
+func (m *Manager) abortLoad(name string, handle *Handle) {
+	m.svcHandler.unregisterPluginDirs(name)
+	if m.proxy != nil {
+		m.proxy.UnregisterPlugin(name)
+	}
+	m.secureTracker.ClosePlugin(name)
+	// A fresh context: the start context is already cancelled, and
+	// Stop's graceful-shutdown window should not be skipped. If the
+	// process ignores it, Stop force-kills after shutdownTimeout.
+	_ = handle.Stop(context.Background()) //nolint:errcheck // best-effort cleanup at shutdown
 }
 
 const maxDynamicDomains = 10
@@ -951,6 +1034,28 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
 
+	// A cold plugin stays cold: no process to restart, no env to
+	// re-read. This also keeps `reload all` (and an LLM calling
+	// plugin_reload) from force-triggering the vault unlock
+	// ceremony out of context.
+	m.handlesMu.RLock()
+	cold := m.isColdLocked(name)
+	m.handlesMu.RUnlock()
+	if cold {
+		log.Printf("[%s] reload skipped: plugin is cold (lazy start)", name)
+		// A flight admitted before this Reload took reloadMu is
+		// mid-start right now; distinguish it so the caller's reply
+		// cannot claim "nothing to reload" while an unlock ceremony
+		// it triggered is still running.
+		m.coldMu.Lock()
+		_, starting := m.coldInflight[name]
+		m.coldMu.Unlock()
+		if starting {
+			return ErrPluginStarting
+		}
+		return ErrPluginCold
+	}
+
 	// Lock the current handle to wait for in-flight tool calls.
 	// Must be inside reloadMu to always see the current handle.
 	m.handlesMu.Lock()
@@ -988,10 +1093,30 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 	}
 	m.secureTracker.ClosePlugin(name)
 	if err := m.Load(ctx, name); err != nil {
+		if errors.Is(err, ErrShuttingDown) {
+			// Shutdown raced the reload; not a plugin defect.
+			return err
+		}
 		m.disablePlugin(name, err.Error())
 		return err
 	}
 	return nil
+}
+
+// authEnvFailClosed disables an auth provider whose credential
+// group failed at eager startup (directory error or group decrypt
+// failure) and reports whether loading may continue. Eager parity
+// with the lazy branch's ensureEnvGroup failure handling.
+func (m *Manager) authEnvFailClosed(name string, manifest *Manifest) bool {
+	if m.envDirError != "" {
+		m.disablePlugin(name, "[env.d directory] "+m.envDirError)
+		return false
+	}
+	if errMsg, ok := m.envErrors[manifest.CredentialGroup]; ok {
+		m.disablePlugin(name, errMsg)
+		return false
+	}
+	return true
 }
 
 // reloadReadState reads the credential group and env state for a
@@ -1052,12 +1177,55 @@ func (m *Manager) reloadIsLoaded(name string) bool {
 
 // ShutdownAll stops all loaded plugins.
 func (m *Manager) ShutdownAll(ctx context.Context) {
-	m.handlesMu.RLock()
+	// Flag shutdown before snapshotting so an in-flight cold start
+	// aborts: Load re-checks the flag in the same critical section as
+	// its handle insert (coldCtx only aborts pending init handshakes
+	// — the exec itself is not context-bound), so no live handle is
+	// inserted after the snapshot leaves it orphaned.
+	m.handlesMu.Lock()
+	m.shuttingDown = true
 	snapshot := make(map[string]*Handle, len(m.handles))
 	for name, handle := range m.handles {
 		snapshot[name] = handle
 	}
-	m.handlesMu.RUnlock()
+	m.handlesMu.Unlock()
+	m.coldCancel()
+
+	// Join admitted cold-start flights before tearing down. A flight
+	// launched before the snapshot finishes launch-or-rollback on
+	// its own — coldCtx aborts pending init handshakes and the Load
+	// insert check aborts the rest — but without this wait its
+	// cleanup (abortLoad stopping a just-spawned process, closing
+	// securefiles) races the securefile and sandbox teardown below.
+	// Bounded by the plugin shutdown timeout, the same knob that
+	// bounds handle stops; a flight still running past it is logged
+	// and left to unwind on its own.
+	m.coldMu.Lock()
+	flights := make([]*coldFlight, 0, len(m.coldInflight))
+	for _, call := range m.coldInflight {
+		flights = append(flights, call)
+	}
+	m.coldMu.Unlock()
+	if len(flights) > 0 {
+		timeout := m.cfg.Plugins.ShutdownTimeout
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timedOut := false
+		for _, call := range flights {
+			if timedOut {
+				break
+			}
+			select {
+			case <-call.done:
+			case <-timer.C:
+				timedOut = true
+				log.Printf("shutdown: timed out after %v waiting for in-flight cold starts (%d flight(s) not joined)", timeout, len(flights))
+			}
+		}
+	}
 
 	for name, handle := range snapshot {
 		if err := handle.Stop(ctx); err != nil {
