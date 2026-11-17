@@ -37,9 +37,9 @@ Verify that a keyring is available:
 
 ```bash
 # Check for Secret Service
-secret-tool store --label='wtmcp-test' service wtmcp.test user test <<< "hello"
-secret-tool lookup service wtmcp.test user test
-secret-tool clear service wtmcp.test user test
+secret-tool store --label='wtmcp-test' service wtmcp.test username test <<< "hello"
+secret-tool lookup service wtmcp.test username test
+secret-tool clear service wtmcp.test username test
 ```
 
 If this works, your keyring is ready.
@@ -601,7 +601,7 @@ If running via SSH, use `security unlock-keychain` to unlock.
 
 ```bash
 # Unlock the keyring by storing a test secret
-secret-tool store --label='wtmcp-unlock' service wtmcp.unlock user test
+secret-tool store --label='wtmcp-unlock' service wtmcp.unlock username test
 # Enter your keyring password when prompted
 ```
 
@@ -692,6 +692,11 @@ Special entries (prefixed with `__`):
 |------|---------|
 | `__oauth_access_<plugin>` | OAuth access token |
 | `__encryption_key` | Token file encryption key |
+
+The vault password that decrypts encrypted env.d files can also
+live in the keyring, under the reserved service `wtmcp.__vault__` (see
+"Password Sources" in the README). It is configured separately via
+`secrets.vault_password_keyring` in config.yaml.
 
 ### Encrypted Token Files
 
