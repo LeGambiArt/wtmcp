@@ -250,9 +250,17 @@ wtmcpctl vault view <file>             # View decrypted content to stdout
 **Password resolution priority:**
 
 1. `--vault-password-file` flag
-2. `WTMCP_VAULT_PASSWORD` environment variable
-3. Config file `secrets.vault_password_file`
-4. Interactive terminal prompt
+2. `--ask-vault-pass` flag (interactive prompt)
+3. `WTMCP_VAULT_PASSWORD` environment variable
+4. Config file sources via the shared resolver
+   (`secrets.vault_password_command`, `secrets.vault_password_keyring`,
+   `secrets.vault_password_file`)
+5. Interactive terminal prompt
+
+A configured source that fails is a hard error (no silent prompt
+fallback); use `--ask-vault-pass` to override it. An invalid
+config.yaml (e.g. a relative `vault_password_command` path) is
+reported loudly instead of being skipped.
 
 **Examples:**
 
