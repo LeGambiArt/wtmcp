@@ -325,9 +325,21 @@ func run(forceStdio bool) error {
 	if auditLogFile == "" {
 		auditLogFile = filepath.Join(wd, "logs", "audit.log")
 	}
+	auditStdout := cfg.Audit.Stdout
+	if auditStdout && cfg.Server.Transport == "stdio" {
+		// The audit log carries verbatim vault failure reasons (broker
+		// argv, stderr tails) by design — the server log is the
+		// designated channel. On stdio that channel is the same pipe
+		// as the JSON-RPC protocol: echoing audit entries there both
+		// corrupts the protocol and hands the model the raw chains
+		// the LLM-visible texts deliberately mask. Force the entries
+		// to the log file only.
+		log.Println("WARNING: audit.stdout disabled: stdio transport shares the audit channel with the protocol; audit entries go to the log file")
+		auditStdout = false
+	}
 	auditor, err := audit.New(audit.Config{
 		LogFile:     auditLogFile,
-		Stdout:      cfg.Audit.Stdout,
+		Stdout:      auditStdout,
 		ScrubFields: cfg.Audit.ScrubFields,
 		FullParams:  cfg.Audit.FullParams,
 		MaxSizeMB:   cfg.Audit.MaxSizeMB,
