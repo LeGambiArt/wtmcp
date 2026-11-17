@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/LeGambiArt/wtmcp/internal/secrets/vault"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -876,6 +877,109 @@ func TestVaultCommand_LoadValidation(t *testing.T) {
 		t.Fatal("expected Load to reject relative argv[0]")
 	} else if !strings.Contains(err.Error(), "absolute path") {
 		t.Fatalf("Load failed for the wrong reason: %v", err)
+	}
+}
+
+func TestVaultCommand_EnvGroupsIntegration(t *testing.T) {
+	// Full path: encrypted env.d files decrypted through the command
+	// source, exactly as the server loads them at startup. Two
+	// encrypted groups must cost a single exec (the per-ID cache),
+	// and a failing broker must disable only the encrypted groups.
+	dir := t.TempDir()
+	envDir := filepath.Join(dir, "env.d")
+	if err := os.MkdirAll(envDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	countfile := filepath.Join(dir, "count")
+	t.Setenv("VAULT_TEST_COUNTFILE", countfile)
+	t.Setenv("VAULT_TEST_PAYLOAD", "integration-password")
+
+	// The stub prints "<payload>-<marker>"; default ID → marker
+	// "default".
+	password := []byte("integration-password-default")
+
+	for _, group := range []string{"alpha", "beta"} {
+		plaintext := []byte(group + "_KEY=" + group + "-value\n")
+		encrypted, err := vault.Encrypt(plaintext, password)
+		if err != nil {
+			t.Fatalf("encrypt %s: %v", group, err)
+		}
+		if err := os.WriteFile(filepath.Join(envDir, group+".env"), encrypted, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(envDir, "plain.env"),
+		[]byte("PLAIN_KEY=plain-value\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := vaultCommandConfig(t, vaultHelperCommand(t, "count"))
+	resolve, closer := ResolveVaultPassword(cfg)
+	defer closer.Close() //nolint:errcheck
+
+	result, err := LoadEnvGroups(envDir, EnvLoadOptions{VaultPassword: resolve})
+	if err != nil {
+		t.Fatalf("LoadEnvGroups: %v", err)
+	}
+	if len(result.Errors) != 0 {
+		t.Fatalf("unexpected errors: %v", result.Errors)
+	}
+	for _, group := range []string{"alpha", "beta"} {
+		vars := result.Groups[group]
+		if vars == nil {
+			t.Fatalf("missing %q group", group)
+		}
+		if vars[group+"_KEY"] != group+"-value" {
+			t.Errorf("%s: got %q, want %q", group, vars[group+"_KEY"], group+"-value")
+		}
+	}
+	if result.Groups["plain"]["PLAIN_KEY"] != "plain-value" {
+		t.Error("plaintext group should be unaffected")
+	}
+
+	lines := readCountFile(t, countfile)
+	if len(lines) != 1 {
+		t.Errorf("exec count = %d, want 1 (both groups share one cached exec)", len(lines))
+	}
+}
+
+func TestVaultCommand_EnvGroupsBrokerFailure(t *testing.T) {
+	dir := t.TempDir()
+	envDir := filepath.Join(dir, "env.d")
+	if err := os.MkdirAll(envDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	encrypted, err := vault.Encrypt([]byte("KEY=value\n"), []byte("some-password"))
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(envDir, "locked.env"), encrypted, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(envDir, "plain.env"),
+		[]byte("PLAIN_KEY=plain-value\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("VAULT_TEST_PAYLOAD", "irrelevant")
+	cfg := vaultCommandConfig(t, vaultHelperCommand(t, "fail"))
+	resolve, closer := ResolveVaultPassword(cfg)
+	defer closer.Close() //nolint:errcheck
+
+	result, err := LoadEnvGroups(envDir, EnvLoadOptions{VaultPassword: resolve})
+	if err != nil {
+		t.Fatalf("LoadEnvGroups must not fail on broker errors: %v", err)
+	}
+	if _, ok := result.Errors["locked"]; !ok {
+		t.Fatal("expected error for 'locked' group (broker failure)")
+	}
+	if !strings.Contains(result.Errors["locked"], "broker exploded") {
+		t.Errorf("error = %q, want broker failure reason", result.Errors["locked"])
+	}
+	if result.Groups["plain"]["PLAIN_KEY"] != "plain-value" {
+		t.Error("plaintext group should still load when the broker fails")
 	}
 }
 
