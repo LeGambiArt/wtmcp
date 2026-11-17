@@ -119,7 +119,8 @@ func (d *MultiDecryptor) Close() error {
 func (d *MultiDecryptor) decryptAnsibleVault(data []byte, _ string) ([]byte, error) {
 	if d.ansibleResolver == nil {
 		return nil, fmt.Errorf("encrypted file but no vault password configured — " +
-			"set WTMCP_VAULT_PASSWORD or secrets.vault_password_file in config.yaml")
+			"set WTMCP_VAULT_PASSWORD, WTMCP_VAULT_PASSWORD_FILE, secrets.vault_password_command, " +
+			"secrets.vault_password_keyring, or secrets.vault_password_file in config.yaml")
 	}
 
 	// Parse header to get vault ID for password resolution.
@@ -204,7 +205,11 @@ func (d *MultiDecryptor) resolveWtmcpPassword() ([]byte, error) {
 		// Pinentry returned a non-cancellation error or empty — fall through.
 	}
 
-	// Fall back to Ansible-style resolution (env vars, files).
+	// Fall back to Ansible-style resolution (env vars, command,
+	// keyring, files). The resolver's failure reason is what the
+	// operator needs (broker denial, timeout, missing keyring
+	// entry) — wrap it instead of replacing it with generic advice
+	// that lists sources the operator has not configured.
 	if d.ansibleResolver != nil {
 		pw, err := d.ansibleResolver("")
 		if err == nil {
@@ -213,10 +218,12 @@ func (d *MultiDecryptor) resolveWtmcpPassword() ([]byte, error) {
 			d.passwordCached = true
 			return pw, nil
 		}
+		return nil, fmt.Errorf("no vault password available: %w", err)
 	}
 
 	return nil, fmt.Errorf("no vault password available — " +
-		"install pinentry, set WTMCP_VAULT_PASSWORD, or configure secrets.vault_password_file")
+		"install pinentry or set one of WTMCP_VAULT_PASSWORD, secrets.vault_password_command, " +
+		"secrets.vault_password_keyring, or secrets.vault_password_file")
 }
 
 // HasPinentry reports whether this decryptor has a working pinentry client.
