@@ -34,6 +34,9 @@ func runCtlCheck(_ *cobra.Command, _ []string) error {
 		fmt.Printf("plugin mode: default\n")
 	}
 	fmt.Printf("user plugins: %v\n", result.Config.Plugins.UserPlugins)
+	if result.Config.Plugins.LazyStart {
+		fmt.Printf("lazy start: enabled (plugins start on first use)\n")
+	}
 
 	diagnostic.PrintVaultStatus(os.Stdout, result)
 	diagnostic.PrintEnvGroups(os.Stdout, result)
