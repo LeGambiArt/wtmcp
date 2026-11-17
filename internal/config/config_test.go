@@ -914,3 +914,28 @@ func TestLoadConfigCollectsWarnings(t *testing.T) {
 		t.Errorf("Warnings = %q, want one unknown-key warning", cfg.Warnings)
 	}
 }
+
+func TestLoadPluginsLazyStart(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	content := "plugins:\n  lazy_start: true\n"
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(configPath, dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Plugins.LazyStart {
+		t.Error("Plugins.LazyStart = false, want true")
+	}
+
+	// Default is off.
+	cfg, err = Load(filepath.Join(dir, "missing.yaml"), dir)
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfg.Plugins.LazyStart {
+		t.Error("Plugins.LazyStart default = true, want false")
+	}
+}
