@@ -1446,3 +1446,68 @@ func TestVaultCommand_FastFailureRetriesAfterExpiry(t *testing.T) {
 		t.Fatalf("exec count at expiry = %d, want 2", n)
 	}
 }
+
+func TestVaultCommand_CancelUnblocksInFlightExec(t *testing.T) {
+	// Cancel cancels the resolver context without doing Close's
+	// teardown: a resolve parked in a broker exec must unwind
+	// promptly (shutdown calls Cancel before joining the control
+	// watcher, which may itself be parked behind a blocked reload),
+	// and a later Close must still complete the join and zero the
+	// caches — Cancel must neither do Close's job nor break it.
+	t.Setenv("VAULT_TEST_PAYLOAD", "slow-password")
+	t.Setenv("VAULT_TEST_SLEEP_SECS", "60")
+	cfg := vaultCommandConfig(t, vaultHelperCommand(t, "sleep"))
+	cfg.Secrets.VaultPasswordCommandTimeout = 30 * time.Second
+
+	resolve, closer := ResolveVaultPassword(cfg)
+	done := make(chan error, 1)
+	go func() {
+		_, err := resolve("")
+		done <- err
+	}()
+
+	// Wait until the exec registers as in-flight.
+	deadline := time.Now().Add(5 * time.Second)
+	var call *inflightVaultCommand
+	for call == nil && time.Now().Before(deadline) {
+		closer.r.mu.Lock()
+		for _, c := range closer.r.inflight {
+			call = c
+		}
+		closer.r.mu.Unlock()
+		if call == nil {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if call == nil {
+		t.Fatal("exec never registered as in-flight")
+	}
+
+	start := time.Now()
+	closer.Cancel()
+	closer.Cancel() // idempotent
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error after Cancel during exec")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("resolve did not return within 5s of Cancel — " +
+			"Cancel is not cancelling the resolver context")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Cancel-to-resolve took %s; the bound is 5s", elapsed)
+	}
+
+	// Nil-safety: a zero closer must not panic.
+	var nilCloser *VaultPasswordCloser
+	nilCloser.Cancel()
+
+	// Semantic split: after Cancel alone, Close still tears down.
+	if err := closer.Close(); err != nil {
+		t.Fatalf("Close after Cancel: %v", err)
+	}
+	if _, err := resolve(""); err == nil {
+		t.Fatal("expected errVaultResolverClosed after Close")
+	}
+}

@@ -442,6 +442,16 @@ func run(forceStdio bool) error {
 	go func() {
 		defer close(cleanupDone)
 		<-ctx.Done()
+		// Cancel the vault resolver BEFORE joining the watcher: a
+		// control reload parked behind a broker-blocked cold start
+		// holds the manager locks Stop() waits on, and the cancel is
+		// what unwinds the blocked resolve (broker exec kill, keyring
+		// read select) so the reload can finish and Stop() return.
+		// This unwinds the resolver-owned sources only; the pinentry
+		// prompt chain is bounded by the decryptor's own context.
+		// Close() after serveAndWait still does the full teardown
+		// (joining execs, zeroing caches); the cancel is idempotent.
+		vaultCloser.Cancel()
 		controlWatcher.Stop()
 		cacheStore.Close() //nolint:errcheck,gosec // best-effort on shutdown
 	}()
@@ -455,6 +465,14 @@ func run(forceStdio bool) error {
 
 	// Sequential shutdown: transport drained, now safe to tear down.
 	log.Println("shutting down plugins...")
+	// Close the vault resolver BEFORE the plugin shutdown: a
+	// resolve may be parked in a broker exec or a keyring read,
+	// and the closer's cancel is what interrupts both (Close also
+	// joins in-flight execs, bounded). ShutdownAll's join timeout
+	// can only bound waits that end.
+	if err := vaultCloser.Close(); err != nil {
+		log.Printf("vault resolver close: %v", err)
+	}
 	mgr.WaitLoaded()
 	mgr.ShutdownAll(context.Background())
 	if collector != nil {
