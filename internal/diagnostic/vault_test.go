@@ -14,7 +14,7 @@ func TestVaultPasswordSource_File(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Secrets.VaultPasswordFile = "/tmp/vault-pass"
 
-	got := VaultPasswordSource(cfg, nil)
+	got := VaultPasswordSource(cfg)
 	want := "file (/tmp/vault-pass)"
 	if got != want {
 		t.Errorf("VaultPasswordSource = %q, want %q", got, want)
@@ -25,43 +25,98 @@ func TestVaultPasswordSource_VaultIDs(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Secrets.VaultIDs = map[string]string{"prod": "/tmp/prod-pass"}
 
-	got := VaultPasswordSource(cfg, nil)
+	got := VaultPasswordSource(cfg)
 	if got != "vault IDs" {
 		t.Errorf("VaultPasswordSource = %q, want %q", got, "vault IDs")
 	}
 }
 
 func TestVaultPasswordSource_EnvVar(t *testing.T) {
-	cfg := &config.Config{}
-	resolver := func(_ string) ([]byte, error) {
-		return []byte("secret"), nil
-	}
+	t.Setenv("WTMCP_VAULT_PASSWORD", "secret")
 
-	got := VaultPasswordSource(cfg, resolver)
-	if got != "env var" {
-		t.Errorf("VaultPasswordSource = %q, want %q", got, "env var")
+	cfg := &config.Config{}
+	got := VaultPasswordSource(cfg)
+	if got != "env var (WTMCP_VAULT_PASSWORD)" {
+		t.Errorf("VaultPasswordSource = %q, want %q", got, "env var (WTMCP_VAULT_PASSWORD)")
+	}
+}
+
+func TestVaultPasswordSource_EnvVarFile(t *testing.T) {
+	t.Setenv("WTMCP_VAULT_PASSWORD_FILE", "/tmp/vault-pass")
+
+	cfg := &config.Config{}
+	got := VaultPasswordSource(cfg)
+	if got != "env var file (/tmp/vault-pass)" {
+		t.Errorf("VaultPasswordSource = %q, want %q", got, "env var file (/tmp/vault-pass)")
+	}
+}
+
+func TestVaultPasswordSource_Command(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Secrets.VaultPasswordCommand = []string{"/usr/bin/vault-broker", "decrypt", "~/.config/wtmcp/vault.age"}
+
+	got := VaultPasswordSource(cfg)
+	want := "command (/usr/bin/vault-broker decrypt ~/.config/wtmcp/vault.age)"
+	if got != want {
+		t.Errorf("VaultPasswordSource = %q, want %q", got, want)
+	}
+}
+
+func TestVaultPasswordSource_Keyring(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Secrets.VaultPasswordKeyring = "default"
+
+	got := VaultPasswordSource(cfg)
+	want := "keyring (wtmcp.__vault__/default)"
+	if got != want {
+		t.Errorf("VaultPasswordSource = %q, want %q", got, want)
 	}
 }
 
 func TestVaultPasswordSource_NotConfigured(t *testing.T) {
 	cfg := &config.Config{}
 
-	got := VaultPasswordSource(cfg, nil)
+	got := VaultPasswordSource(cfg)
 	if got != "not configured" {
 		t.Errorf("VaultPasswordSource = %q, want %q", got, "not configured")
 	}
 }
 
-func TestVaultPasswordSource_FileTakesPrecedence(t *testing.T) {
+func TestVaultPasswordSource_EnvVarTakesPrecedence(t *testing.T) {
+	// Resolution order: env var > env var file > command > keyring >
+	// config file. The labeler must report the first configured
+	// source, not the strongest-looking config field.
+	t.Setenv("WTMCP_VAULT_PASSWORD", "secret")
+
 	cfg := &config.Config{}
+	cfg.Secrets.VaultPasswordCommand = []string{"/usr/bin/vault-broker"}
+	cfg.Secrets.VaultPasswordKeyring = "default"
 	cfg.Secrets.VaultPasswordFile = "/tmp/vault-pass"
 	cfg.Secrets.VaultIDs = map[string]string{"prod": "/tmp/prod-pass"}
 
-	got := VaultPasswordSource(cfg, func(_ string) ([]byte, error) {
-		return []byte("secret"), nil
-	})
-	if got != "file (/tmp/vault-pass)" {
-		t.Errorf("file should take precedence, got %q", got)
+	if got := VaultPasswordSource(cfg); got != "env var (WTMCP_VAULT_PASSWORD)" {
+		t.Errorf("env var should take precedence, got %q", got)
+	}
+}
+
+func TestVaultPasswordSource_CommandBeatsKeyringAndFile(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Secrets.VaultPasswordCommand = []string{"/usr/bin/vault-broker"}
+	cfg.Secrets.VaultPasswordKeyring = "default"
+	cfg.Secrets.VaultPasswordFile = "/tmp/vault-pass"
+
+	if got := VaultPasswordSource(cfg); got != "command (/usr/bin/vault-broker)" {
+		t.Errorf("command should take precedence over keyring and file, got %q", got)
+	}
+}
+
+func TestVaultPasswordSource_KeyringBeatsFile(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Secrets.VaultPasswordKeyring = "default"
+	cfg.Secrets.VaultPasswordFile = "/tmp/vault-pass"
+
+	if got := VaultPasswordSource(cfg); got != "keyring (wtmcp.__vault__/default)" {
+		t.Errorf("keyring should take precedence over file, got %q", got)
 	}
 }
 
@@ -140,10 +195,58 @@ func TestPrintCredentialFileStatus_ReadError(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	PrintCredentialFileStatus(&buf, cfg, resolver)
+	PrintCredentialFileStatus(&buf, cfg, resolver, nil)
 
 	got := buf.String()
 	if got != "" && !bytes.Contains([]byte(got), []byte("read error")) {
 		t.Errorf("expected empty output or read error, got: %q", got)
+	}
+}
+
+func TestVaultPasswordSource_ConsumedSource(t *testing.T) {
+	// After discovery resolved with WTMCP_VAULT_PASSWORD, the env
+	// var is unset — the labeler must still report what actually
+	// answered instead of "not configured".
+	t.Setenv("WTMCP_VAULT_PASSWORD", "consumed-secret")
+
+	cfg := &config.Config{}
+	resolve, closer := config.ResolveVaultPassword(cfg)
+	defer closer.Close() //nolint:errcheck
+
+	if _, err := resolve(""); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if val, ok := os.LookupEnv("WTMCP_VAULT_PASSWORD"); ok {
+		t.Fatalf("env var should be consumed, still set: %q", val)
+	}
+
+	got := effectiveVaultPasswordSource(cfg, closer)
+	if got != "env var (consumed)" {
+		t.Errorf("effectiveVaultPasswordSource = %q, want %q", got, "env var (consumed)")
+	}
+
+	// No resolver activity: falls back to the static labeler.
+	if got := effectiveVaultPasswordSource(cfg, nil); got != "not configured" {
+		t.Errorf("nil closer: got %q, want %q", got, "not configured")
+	}
+}
+
+func TestVaultIDFromData(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"vault 1.1 has no ID", []byte("$ANSIBLE_VAULT;1.1;AES256\nabc"), ""},
+		{"vault 1.2 with ID", []byte("$ANSIBLE_VAULT;1.2;AES256;prod\nabc"), "prod"},
+		{"plaintext", []byte("KEY=value\n"), ""},
+		{"wtmcp vault format", []byte("$WTMCP_VAULT;1;AES256GCM\nabc"), ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := vaultIDFromData(tt.data); got != tt.want {
+				t.Errorf("vaultIDFromData = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
