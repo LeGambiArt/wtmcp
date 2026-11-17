@@ -3,6 +3,7 @@ package plugin
 import (
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 
 	"github.com/LeGambiArt/wtmcp/internal/config"
@@ -13,6 +14,7 @@ type DiscoveryOptions struct {
 	ConfigPath          string // Optional config file path
 	WorkdirOverride     string // Optional workdir override
 	SkipConfigFiltering bool   // If true, ignore plugins.enabled and plugins.disabled during discovery
+	EagerEnv            bool   // If true, decrypt env groups even with plugins.lazy_start (check --decrypt)
 }
 
 // DiscoveryResult contains the results of plugin discovery.
@@ -28,8 +30,8 @@ type DiscoveryResult struct {
 	VaultResolver func(vaultID string) ([]byte, error)
 	VaultCloser   *config.VaultPasswordCloser
 	// LazyStart reports that env groups were intentionally not
-	// loaded (plugins.lazy_start): an empty EnvGroups here means
-	// "cold", not "no credentials".
+	// loaded (plugins.lazy_start and no eager-env override): an
+	// empty EnvGroups here means "cold", not "no credentials".
 	LazyStart bool
 }
 
@@ -75,9 +77,24 @@ func Discover(opts DiscoveryOptions) (*DiscoveryResult, error) {
 	var envGroups config.EnvGroups
 	var envErrors map[string]string
 	var envDirError string
-	if cfg.Plugins.LazyStart {
+	if cfg.Plugins.LazyStart && !opts.EagerEnv {
 		envGroups = make(config.EnvGroups)
 		envErrors = make(map[string]string)
+		// No-ceremony checks still run: the env.d directory
+		// permission gate needs no vault password, and hiding it
+		// made plain `check` report a clean bill of health for a
+		// world-readable env.d — the exact misconfiguration the
+		// gate exists to catch.
+		if info, statErr := os.Stat(envDir); statErr == nil {
+			if permErr := config.CheckPermissions(envDir, info); permErr != nil {
+				envDirError = permErr.Error()
+			}
+		} else if !os.IsNotExist(statErr) {
+			envDirError = statErr.Error()
+		}
+		if envDirError != "" {
+			log.Printf("WARNING: env.d directory error: %s", envDirError)
+		}
 	} else {
 		envResult, err := config.LoadEnvGroups(envDir, envOpts)
 		if err != nil {
@@ -117,14 +134,18 @@ func Discover(opts DiscoveryOptions) (*DiscoveryResult, error) {
 	}
 
 	return &DiscoveryResult{
-		Workdir:       workdir,
-		ConfigPath:    cfgPath,
-		Config:        cfg,
-		EnvDir:        envDir,
-		EnvGroups:     envGroups,
-		EnvErrors:     envErrors,
-		EnvDirError:   envDirError,
-		LazyStart:     cfg.Plugins.LazyStart,
+		Workdir:     workdir,
+		ConfigPath:  cfgPath,
+		Config:      cfg,
+		EnvDir:      envDir,
+		EnvGroups:   envGroups,
+		EnvErrors:   envErrors,
+		EnvDirError: envDirError,
+		// Report "cold" only when env groups were actually left
+		// unloaded: check --decrypt (EagerEnv) loads them despite
+		// plugins.lazy_start, so the diagnostics must not claim they
+		// decrypt on first use.
+		LazyStart:     cfg.Plugins.LazyStart && !opts.EagerEnv,
 		Manager:       mgr,
 		VaultResolver: resolve,
 		VaultCloser:   vaultCloser,
