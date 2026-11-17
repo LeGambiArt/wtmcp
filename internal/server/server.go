@@ -517,6 +517,21 @@ func registerManagementTools(deps *serverDeps) {
 						deferredCount++
 					}
 				}
+
+				if mgr.IsCold(name) {
+					plugins = append(plugins, map[string]any{
+						"name":        name,
+						"status":      "cold",
+						"version":     manifest.Version,
+						"description": manifest.Description,
+						"execution":   manifest.Execution,
+						"tools":       len(manifest.Tools),
+						"primary":     primaryCount,
+						"deferred":    deferredCount,
+					})
+					continue
+				}
+
 				plugins = append(plugins, map[string]any{
 					"name":        name,
 					"version":     manifest.Version,

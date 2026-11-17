@@ -27,6 +27,10 @@ type DiscoveryResult struct {
 	Manager       *Manager
 	VaultResolver func(vaultID string) ([]byte, error)
 	VaultCloser   *config.VaultPasswordCloser
+	// LazyStart reports that env groups were intentionally not
+	// loaded (plugins.lazy_start): an empty EnvGroups here means
+	// "cold", not "no credentials".
+	LazyStart bool
 }
 
 // Close releases resources held by the discovery result,
@@ -59,18 +63,33 @@ func Discover(opts DiscoveryOptions) (*DiscoveryResult, error) {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 
-	// Load scoped env.d groups (not into process env)
+	// Load scoped env.d groups (not into process env). With lazy
+	// start, no bulk decryption: groups load per-plugin on first
+	// use (Manager.StartCold) so check/discovery never costs the
+	// vault unlock ceremony.
 	envDir := config.ResolveEnvDir(cfg, workdir)
 	resolve, vaultCloser := config.ResolveVaultPassword(cfg)
 	envOpts := config.EnvLoadOptions{
 		VaultPassword: resolve,
 	}
-	envResult, err := config.LoadEnvGroups(envDir, envOpts)
-	if err != nil {
-		return nil, fmt.Errorf("load env: %w", err)
-	}
-	if envResult.DirError != "" {
-		log.Printf("WARNING: env.d directory error: %s", envResult.DirError)
+	var envGroups config.EnvGroups
+	var envErrors map[string]string
+	var envDirError string
+	if cfg.Plugins.LazyStart {
+		envGroups = make(config.EnvGroups)
+		envErrors = make(map[string]string)
+	} else {
+		envResult, err := config.LoadEnvGroups(envDir, envOpts)
+		if err != nil {
+			_ = vaultCloser.Close() // best-effort cleanup on error path
+			return nil, fmt.Errorf("load env: %w", err)
+		}
+		envGroups = envResult.Groups
+		envErrors = envResult.Errors
+		envDirError = envResult.DirError
+		if envResult.DirError != "" {
+			log.Printf("WARNING: env.d directory error: %s", envResult.DirError)
+		}
 	}
 
 	// When SkipConfigFiltering is set, temporarily clear the enabled
@@ -85,7 +104,7 @@ func Discover(opts DiscoveryOptions) (*DiscoveryResult, error) {
 	}
 
 	// Create manager with nil dependencies (discovery only)
-	mgr := NewManager(nil, nil, nil, cfg, envResult.Groups, envResult.Errors, envResult.DirError, workdir, envDir, envOpts, "")
+	mgr := NewManager(nil, nil, nil, cfg, envGroups, envErrors, envDirError, workdir, envDir, envOpts, "")
 
 	// Discover plugins (without loading/starting them)
 	if err := mgr.Discover(cfg.PluginDirs, cfg.UserPluginDir); err != nil {
@@ -102,9 +121,10 @@ func Discover(opts DiscoveryOptions) (*DiscoveryResult, error) {
 		ConfigPath:    cfgPath,
 		Config:        cfg,
 		EnvDir:        envDir,
-		EnvGroups:     envResult.Groups,
-		EnvErrors:     envResult.Errors,
-		EnvDirError:   envResult.DirError,
+		EnvGroups:     envGroups,
+		EnvErrors:     envErrors,
+		EnvDirError:   envDirError,
+		LazyStart:     cfg.Plugins.LazyStart,
 		Manager:       mgr,
 		VaultResolver: resolve,
 		VaultCloser:   vaultCloser,
