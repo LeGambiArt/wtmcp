@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/LeGambiArt/wtmcp/internal/config"
@@ -732,6 +733,12 @@ func (t *ToolDef) ParamsSchema() map[string]any {
 			required = append(required, name)
 		}
 	}
+	// required is a set semantically. Sort it so the marshaled schema
+	// is byte-stable across constructions — map iteration order is
+	// randomized, and json.Marshal preserves slice order, so an
+	// unsorted required made identical schemas hash differently
+	// (the confirm-state schema hash depends on this stability).
+	sort.Strings(required)
 
 	schema := map[string]any{
 		"type":       "object",

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -30,6 +32,11 @@ const (
 
 	confirmStateVersion = 1
 )
+
+// nullParams is the literal scrubbed output of a call with no
+// arguments; a package-level value so the attachment gate compares
+// without copying the payload.
+var nullParams = []byte("null")
 
 var (
 	errConfirmResponseMissing = errors.New("no confirmation response")
@@ -64,6 +71,7 @@ type confirmStatePayload struct {
 	CorrelationID string `json:"cid"`
 	Nonce         string `json:"n"`
 	Expires       int64  `json:"exp"`
+	SchemaHash    string `json:"sh"`
 }
 
 func newConfirmStateStore() *confirmStateStore {
@@ -80,12 +88,20 @@ func newConfirmStateStore() *confirmStateStore {
 
 // issue returns a request state bound to this exact tool call. The
 // correlation ID is carried so both rounds share it in the audit log.
-func (s *confirmStateStore) issue(correlationID, plugName, toolName string, params []byte) string {
+// The schema hash binds the state to the declared parameter schema of
+// the registration that issued it, so a reload with a changed schema
+// cannot redeem it.
+func (s *confirmStateStore) issue(correlationID, plugName, toolName string, params []byte, schemaHash string) string {
+	// The marshal cannot fail: the payload is a struct of int and
+	// string fields. A silent failure would sign an empty payload and
+	// reject every retry with a misleading "state does not match",
+	// which is why the infallibility is stated rather than checked.
 	payload, _ := json.Marshal(confirmStatePayload{
 		Version:       confirmStateVersion,
 		CorrelationID: correlationID,
 		Nonce:         rand.Text(),
 		Expires:       s.now().Add(writeConfirmTTL).Unix(),
+		SchemaHash:    schemaHash,
 	})
 	encoded := base64.RawURLEncoding.EncodeToString(payload)
 	sig := s.sign(encoded, plugName, toolName, params)
@@ -93,9 +109,12 @@ func (s *confirmStateStore) issue(correlationID, plugName, toolName string, para
 }
 
 // redeem verifies that state was issued by this process for exactly this
-// tool call, is unexpired and unused, then marks it used. It returns the
-// correlation ID of the round that requested the confirmation.
-func (s *confirmStateStore) redeem(state, plugName, toolName string, params []byte) (string, error) {
+// tool call, under the declared schema of the current registration, is
+// unexpired and unused, then marks it used. A state minted under an
+// older schema (for example after a plugin reload changed it) is an
+// invalid retry. It returns the correlation ID of the round that
+// requested the confirmation.
+func (s *confirmStateStore) redeem(state, plugName, toolName string, params []byte, schemaHash string) (string, error) {
 	if state == "" {
 		return "", errConfirmStateMissing
 	}
@@ -114,6 +133,9 @@ func (s *confirmStateStore) redeem(state, plugName, toolName string, params []by
 	var payload confirmStatePayload
 	if err := json.Unmarshal(raw, &payload); err != nil ||
 		payload.Version != confirmStateVersion || payload.Nonce == "" {
+		return "", errConfirmStateMismatch
+	}
+	if payload.SchemaHash != schemaHash {
 		return "", errConfirmStateMismatch
 	}
 
@@ -179,17 +201,110 @@ func modernClientSupportsFormElicitation(ctx context.Context) bool {
 	return elicit.Form != nil || elicit.URL == nil
 }
 
-func buildWriteElicitParams(toolName string, scrubbedParams []byte) mcp.ElicitationParams {
-	return mcp.ElicitationParams{
+func buildWriteElicitParams(toolName string, scrubbedParams json.RawMessage, declared map[string]bool, itemDeclared map[string]map[string]bool) (mcp.ElicitationParams, bool, error) {
+	// Normalize once so the message and the attachment cannot
+	// disagree about invalid UTF-8: json.Marshal coerces Go strings
+	// per byte, while ToValidUTF8 collapses runs. Both surfaces get
+	// the same normalized values.
+	toolName = strings.ToValidUTF8(toolName, string(utf8.RuneError))
+	scrubbedParams = json.RawMessage(strings.ToValidUTF8(string(scrubbedParams), string(utf8.RuneError)))
+
+	elicitToolName := formatElicitToolName(toolName)
+	message, complete := formatElicitParamsChecked(scrubbedParams, maxElicitParamLen, declared, itemDeclared)
+	elicitParams := mcp.ElicitationParams{
 		Mode: mcp.ElicitationModeForm,
 		Message: fmt.Sprintf(
 			"Confirm: execute %s?\n\nParameters:\n%s",
-			formatElicitToolName(toolName), formatElicitParams(scrubbedParams, maxElicitParamLen, nil)),
+			elicitToolName, message),
 		RequestedSchema: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{},
 		},
 	}
+	// Structured attachment for clients that render confirmations
+	// themselves: the full scrubbed parameters, so such a client can
+	// collapse and expand them instead of relying on the bounded
+	// message summary above. The message remains the fallback for
+	// flat clients. Beyond a size cap a tombstone is attached so a
+	// capable client knows to fall back to the message markers; the
+	// summary and its markers apply either way. Versioned so the
+	// shape can evolve without a key rename. tool_name is the exact
+	// dispatched name — dispatch, audit, and the confirm-state HMAC
+	// all bind it, so the attachment must not truncate or strip it.
+	// display_unsafe is the in-band half of the wire-escape contract
+	// below: it tells a client that JSON-DECODES this attachment that
+	// the recovered values may contain bidi overrides, zero-width
+	// joiners, and other display-spoofing runes, so it must sanitize
+	// before rendering. The plain-text message is already sanitized.
+	confirmation := map[string]any{
+		"version":        1,
+		"tool_name":      toolName,
+		"display_unsafe": true,
+	}
+	switch {
+	case bytes.Equal(scrubbedParams, nullParams):
+		// No arguments: nothing to render beyond the message.
+		confirmation["omitted"] = "no_arguments"
+	case len(scrubbedParams) <= maxElicitMetaParamsBytes:
+		confirmation["arguments"] = scrubbedParams
+	default:
+		// With the attachment gone the bounded message is the only
+		// view of the call, so the gate blocks instead of prompting.
+		complete = false
+		confirmation["omitted"] = "size_exceeded"
+	}
+	// The escape pass covers the WHOLE attachment — arguments and
+	// tool_name alike: after the exact-name change the
+	// unvalidated-registration path can carry raw invisibles in the
+	// name, and escaping only the parameters would leave the wire
+	// form unsafe for verbatim byte renderers in the field whose
+	// point is exactness. The escape is WIRE ENCODING only: it
+	// rewrites the marshaled bytes inside string literals, so a
+	// client that renders those bytes verbatim sees inert \uXXXX
+	// text, while a client that JSON-DECODES the attachment recovers
+	// the raw runes (bidi overrides, zero-width joiners, DEL) and
+	// must apply its own display sanitization — the plain-text
+	// message built by formatElicitParams, escaped and bounded by
+	// finalizeElicitMessage, remains the only render-safe surface.
+	// Faithfulness here is in the decoded value, which is also how
+	// the scrubber's [REDACTED] already qualifies it. Astral runes
+	// must escape as surrogate pairs; escapeInvisibleControls shares
+	// that helper with the message path.
+	attachment, err := json.Marshal(confirmation)
+	if err != nil {
+		return mcp.ElicitationParams{}, false, err
+	}
+	escaped, _ := escapeInvisibleControls(string(attachment))
+	if len(escaped) > maxElicitMetaParamsBytes {
+		// The escaped form is what hits the wire. A raw payload under
+		// the cap can expand up to 6x, so the tombstone is selected
+		// by the post-escape size, including envelope and tool name.
+		// With the attachment gone, the bounded message is the only
+		// view of the call: a free-text field that renders as a
+		// ~1000-byte marked prefix would leave the approver signing
+		// off on megabytes they never saw on any surface. The gate
+		// blocks instead of prompting.
+		complete = false
+		confirmation["omitted"] = "size_exceeded"
+		delete(confirmation, "arguments")
+		// tool_name stays exact here as everywhere else in the
+		// attachment; a pathological unvalidated name that pushes the
+		// tombstone past the cap fails the size check below and blocks.
+		attachment, err = json.Marshal(confirmation)
+		if err != nil {
+			return mcp.ElicitationParams{}, false, err
+		}
+		escaped, _ = escapeInvisibleControls(string(attachment))
+		if len(escaped) > maxElicitMetaParamsBytes {
+			return mcp.ElicitationParams{}, false, fmt.Errorf("tool_call_confirmation tombstone exceeds %d bytes", maxElicitMetaParamsBytes)
+		}
+	}
+	elicitParams.Meta = &mcp.Meta{
+		AdditionalFields: map[string]any{
+			"tool_call_confirmation": json.RawMessage(escaped),
+		},
+	}
+	return elicitParams, complete, nil
 }
 
 func writeElicitBlockResult(toolName, elicitAction string) *mcp.CallToolResult {
@@ -199,6 +314,8 @@ func writeElicitBlockResult(toolName, elicitAction string) *mcp.CallToolResult {
 		outputText = fmt.Sprintf("%s: confirmation failed, please try again", toolName)
 	case "unsupported":
 		outputText = fmt.Sprintf("%s: write tools require elicitation support", toolName)
+	case "incomplete":
+		outputText = fmt.Sprintf("%s: the confirmation could not render every parameter; write blocked", toolName)
 	default:
 		outputText = fmt.Sprintf("%s: operation declined by user", toolName)
 	}
@@ -217,11 +334,14 @@ func handleWriteElicitation(
 	req mcp.CallToolRequest,
 	toolName, plugName string,
 	params []byte,
+	declared map[string]bool,
+	itemDeclared map[string]map[string]bool,
+	declaredHash string,
 	elicitationStrict bool,
 	auditor *audit.Logger,
 ) (context.Context, *mcp.CallToolResult, bool) {
 	if mcp.IsModernProtocol(mcpserver.RequestProtocolVersion(ctx)) {
-		return handleModernWriteElicitation(ctx, req, toolName, plugName, params, elicitationStrict, auditor)
+		return handleModernWriteElicitation(ctx, req, toolName, plugName, params, declared, itemDeclared, declaredHash, elicitationStrict, auditor)
 	}
 
 	if !sessionSupportsElicitation(ctx) {
@@ -229,9 +349,27 @@ func handleWriteElicitation(
 		return ctx, result, proceed
 	}
 
+	// The params cap bounds the whole gate, including the scrubber's
+	// recursive decode: check the raw size before ScrubJSON so an
+	// oversized payload cannot reach it on stdio, which has no
+	// transport body limit.
+	if len(params) > maxElicitParamsBytes {
+		auditor.Elicitation(ctx, plugName, toolName, "incomplete")
+		return ctx, writeElicitBlockResult(toolName, "incomplete"), false
+	}
+
+	elicitParams, complete, err := buildWriteElicitParams(toolName, elicitScrubber.ScrubJSON(params), declared, itemDeclared)
+	if err != nil {
+		auditor.Elicitation(ctx, plugName, toolName, "error")
+		return ctx, writeElicitBlockResult(toolName, "error"), false
+	}
+	if !complete {
+		auditor.Elicitation(ctx, plugName, toolName, "incomplete")
+		return ctx, writeElicitBlockResult(toolName, "incomplete"), false
+	}
 	elicitResult, elicitErr := srv.RequestElicitation(ctx,
 		mcp.ElicitationRequest{
-			Params: buildWriteElicitParams(toolName, elicitScrubber.ScrubJSON(params)),
+			Params: elicitParams,
 		})
 	if errors.Is(elicitErr, mcpserver.ErrElicitationNotSupported) {
 		result, proceed := elicitationUnsupported(ctx, toolName, plugName, elicitationStrict, auditor)
@@ -256,6 +394,9 @@ func handleModernWriteElicitation(
 	req mcp.CallToolRequest,
 	toolName, plugName string,
 	params []byte,
+	declared map[string]bool,
+	itemDeclared map[string]map[string]bool,
+	declaredHash string,
 	elicitationStrict bool,
 	auditor *audit.Logger,
 ) (context.Context, *mcp.CallToolResult, bool) {
@@ -270,7 +411,7 @@ func handleModernWriteElicitation(
 		err := errConfirmResponseMissing
 		var correlationID string
 		if answer != nil {
-			correlationID, err = confirmStates.redeem(roundTrip.RequestState, plugName, toolName, params)
+			correlationID, err = confirmStates.redeem(roundTrip.RequestState, plugName, toolName, params, declaredHash)
 		}
 		if err == nil {
 			if correlationID != "" {
@@ -289,16 +430,38 @@ func handleModernWriteElicitation(
 		auditor.Elicitation(ctx, plugName, toolName, "invalid_retry")
 	}
 
-	state := confirmStates.issue(audit.CorrelationID(ctx), plugName, toolName, params)
+	// Same raw-size cap as the legacy path, before ScrubJSON.
+	if len(params) > maxElicitParamsBytes {
+		auditor.Elicitation(ctx, plugName, toolName, "incomplete")
+		return ctx, writeElicitBlockResult(toolName, "incomplete"), false
+	}
+
+	elicitParams, complete, err := buildWriteElicitParams(toolName, elicitScrubber.ScrubJSON(params), declared, itemDeclared)
+	if err != nil {
+		auditor.Elicitation(ctx, plugName, toolName, "error")
+		return ctx, writeElicitBlockResult(toolName, "error"), false
+	}
+	if !complete {
+		auditor.Elicitation(ctx, plugName, toolName, "incomplete")
+		return ctx, writeElicitBlockResult(toolName, "incomplete"), false
+	}
+	state := confirmStates.issue(audit.CorrelationID(ctx), plugName, toolName, params, declaredHash)
 	auditor.Elicitation(ctx, plugName, toolName, "requested")
 	return ctx, mcpserver.NewInputRequestBuilder(state).
-		Elicit(writeElicitID, buildWriteElicitParams(toolName, elicitScrubber.ScrubJSON(params))).
+		Elicit(writeElicitID, elicitParams).
 		ToolResult(), false
 }
 
 // elicitationUnsupported handles clients that cannot confirm writes:
 // strict mode blocks the write, otherwise it proceeds unconfirmed.
 // Both outcomes are audited.
+//
+// The non-strict fallthrough is a deliberate trust decision, not an
+// oversight: operators who run without elicitation_strict accept
+// that a client which never sees a confirmation message still gets
+// the write — the gate protects approvable prompts, it does not
+// forbid unconfirmed execution. Strict mode exists for deployments
+// where that trade is unacceptable.
 func elicitationUnsupported(
 	ctx context.Context,
 	toolName, plugName string,

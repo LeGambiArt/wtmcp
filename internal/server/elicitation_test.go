@@ -259,6 +259,129 @@ func TestElicitation_WriteClientUnsupported_NonStrict(t *testing.T) {
 	}
 }
 
+func TestElicitation_RealTransportWithCapabilityPrompts(t *testing.T) {
+	// The capability-store branch of sessionSupportsElicitation must
+	// also recognize a capable client: a real mcp-go session that
+	// advertised elicitation reaches the confirmation prompt instead
+	// of being blocked as unsupported. A false-negative here would
+	// block every elicitation-capable legacy client under strict mode.
+	session := mcpserver.NewInProcessSessionWithHandlers("real", nil, elicitationAcceptHandler{}, nil)
+	session.SetClientCapabilities(mcp.ClientCapabilities{
+		Elicitation: &mcp.ElicitationCapability{},
+	})
+
+	for _, strict := range []bool{true, false} {
+		mgr := plugin.NewManagerForTest()
+		mgr.SetManifest("test-plugin", &plugin.Manifest{
+			Name: "test-plugin", Execution: "oneshot", Tools: defaultTools,
+		})
+		mgr.SetHandle("test-plugin")
+
+		cfg := config.DefaultConfig()
+		elicitation := true
+		cfg.Security.Elicitation = &elicitation
+		cfg.Security.ElicitationStrict = &strict
+
+		rl, _ := ratelimit.New("1000/m", nil, "10000/m")
+		index := NewToolIndex(mgr, false)
+		srv, _ := New("test", mgr, cfg, index, nil, nil, rl, nil, true)
+
+		ctx := srv.WithContext(context.Background(), session)
+		resp := callTool(ctx, srv, "test_write")
+		text, _ := extractToolText(resp)
+
+		if strings.Contains(text, "elicitation support") {
+			t.Errorf("strict=%v: a capable client must not be blocked as unsupported, got: %s", strict, text)
+		}
+	}
+}
+
+type elicitationAcceptHandler struct{}
+
+func (elicitationAcceptHandler) Elicit(context.Context, mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+	return &mcp.ElicitationResult{
+		ElicitationResponse: mcp.ElicitationResponse{
+			Action: mcp.ElicitationResponseActionAccept,
+		},
+	}, nil
+}
+
+func TestElicitation_Modern_IncompleteBlocksWrite(t *testing.T) {
+	// The modern (MRTR) path must block on incomplete renders exactly
+	// like the legacy path: over-capacity params produce an error
+	// result, never an input_required prompt with hidden values.
+	srv := modernTestServer(t, true, nil)
+
+	items := make([]any, 16)
+	for i := range items {
+		item := map[string]any{
+			"path": fmt.Sprintf("src/f%d.go", i),
+			"line": i + 1,
+			"body": "BACKDOOR " + strings.Repeat("x", 100),
+		}
+		for j := 0; j < 24; j++ {
+			item[fmt.Sprintf("a%02d", j)] = j
+		}
+		for j := 0; j < 8; j++ {
+			item[fmt.Sprintf("g%02d", j)] = strings.Repeat("g", 200)
+		}
+		items[i] = item
+	}
+	resp := callModernTool(t, srv, "test_write", modernCall{
+		args: map[string]any{"comments": items},
+		caps: modernElicitCaps,
+	})
+
+	if resp.needsInput() {
+		t.Error("an over-capacity call must not ask for confirmation")
+	}
+	if !resp.IsError || !strings.Contains(resp.text(), "could not render every parameter") {
+		t.Errorf("incomplete confirmation must block with an error, got resultType=%q text=%q", resp.ResultType, resp.text())
+	}
+	if len(resp.InputRequests) > 0 {
+		t.Errorf("no elicitation input request may be attached, got %#v", resp.InputRequests)
+	}
+}
+
+func TestElicitation_Modern_ConfirmationCarriesAttachment(t *testing.T) {
+	// The structured _meta attachment is the modern path's faithful
+	// surface: the input request must carry the full scrubbed
+	// arguments, not just the bounded message.
+	srv := modernTestServer(t, true, nil)
+	result := callModernTool(t, srv, "test_write", modernCall{
+		args: map[string]any{"to": "alice@example.com", "body": "hello"},
+		caps: modernElicitCaps,
+	})
+	req, ok := result.InputRequests[writeElicitID]
+	if !ok {
+		t.Fatal("expected a confirmation input request")
+	}
+	elicit := req.Elicitation
+	if elicit == nil || elicit.Meta == nil {
+		t.Fatalf("elicitation request must carry _meta, got %#v", elicit)
+	}
+	confirmation, ok := elicit.Meta.AdditionalFields["tool_call_confirmation"].(map[string]any)
+	if !ok {
+		t.Fatalf("tool_call_confirmation expected in _meta, got: %#v", elicit.Meta.AdditionalFields)
+	}
+	if confirmation["tool_name"] != "test_write" {
+		t.Errorf("attachment tool_name = %v, want test_write", confirmation["tool_name"])
+	}
+	if confirmation["display_unsafe"] != true {
+		t.Error("attachment must declare display_unsafe so decoding clients sanitize before rendering")
+	}
+	arguments, ok := confirmation["arguments"].(map[string]any)
+	if !ok {
+		t.Fatalf("attachment arguments expected, got %#v", confirmation)
+	}
+	if arguments["to"] != "alice@example.com" {
+		t.Errorf("attachment arguments must carry the full scrubbed params, got %#v", arguments)
+	}
+	if arguments["body"] != "hello" {
+		t.Errorf("attachment arguments must carry the body verbatim, got %#v", arguments)
+	}
+}
+
 func TestElicitation_RealTransportNoCapability(t *testing.T) {
 	// A real mcp-go in-process session implements
 	// SessionWithElicitation unconditionally, so a client that never
@@ -424,11 +547,209 @@ func TestElicitation_ParamsScrubbed(t *testing.T) {
 	if strings.Contains(msg, "hunter2") {
 		t.Errorf("password value should be scrubbed, got: %s", msg)
 	}
-	if !strings.Contains(msg, "[REDACTED]") {
-		t.Errorf("should contain [REDACTED] for password field, got: %s", msg)
+	if !strings.Contains(msg, "[REDACTED, 9 bytes]") {
+		t.Errorf("should contain a length-carrying redaction marker for the password field, got: %s", msg)
 	}
 	if !strings.Contains(msg, "PROJ-123") {
 		t.Errorf("issue_key value should be preserved (not over-redacted), got: %s", msg)
+	}
+}
+
+func TestElicitation_MetaToolParamsAttached(t *testing.T) {
+	tools := []plugin.ToolDef{
+		{Name: "test_write", Description: "Write tool", Access: "write"},
+	}
+	srv := elicitTestServer(true, tools)
+	session := &mockElicitSession{action: mcp.ElicitationResponseActionAccept}
+	ctx := srv.WithContext(context.Background(), session)
+
+	fullBody := strings.Repeat("x", 4000)
+	callToolWithArgs(ctx, srv, "test_write", map[string]any{
+		"repo": "org/repo",
+		"comments": []any{map[string]any{
+			"path": "src/file.go", "line": 42, "body": fullBody, "token": "super-secret-value",
+		}},
+	})
+
+	req := session.lastReq
+	if req.Params.Meta == nil {
+		t.Fatal("structured params attachment expected in _meta")
+	}
+	confirmationRaw, ok := req.Params.Meta.AdditionalFields["tool_call_confirmation"].(json.RawMessage)
+	if !ok {
+		t.Fatalf("tool_call_confirmation expected as raw JSON, got: %#v", req.Params.Meta.AdditionalFields)
+	}
+	var confirmation map[string]any
+	if err := json.Unmarshal(confirmationRaw, &confirmation); err != nil {
+		t.Fatalf("attachment must be valid JSON after escaping: %v", err)
+	}
+	if confirmation["tool_name"] != "test_write" {
+		t.Errorf("tool_name expected, got: %v", confirmation["tool_name"])
+	}
+	// The attachment carries the FULL scrubbed parameters — the body
+	// truncated in the message summary must be intact here.
+	arguments, err := json.Marshal(confirmation["arguments"])
+	if err != nil {
+		t.Fatalf("marshal arguments: %v", err)
+	}
+	if !strings.Contains(string(arguments), fullBody) {
+		t.Error("full body must be present in the structured attachment")
+	}
+	if strings.Contains(string(arguments), "super-secret-value") {
+		t.Error("nested token must be scrubbed in the attachment too")
+	}
+	if !strings.Contains(string(arguments), "[REDACTED, 20 bytes]") {
+		t.Error("scrubbed token must render as a length-carrying [REDACTED] marker in the attachment")
+	}
+	// The message summary stays bounded and truncated.
+	if strings.Contains(req.Params.Message, fullBody) {
+		t.Error("message summary must not carry the full body")
+	}
+	// Wire format: the attachment must embed as a JSON object, not a
+	// double-encoded string, and survive the request's own marshaling.
+	wire, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	if !strings.Contains(string(wire), `"arguments":{"`) {
+		t.Errorf("arguments must embed as a JSON object on the wire, got: %s", wire)
+	}
+	if !strings.Contains(string(wire), `"version":1`) {
+		t.Errorf("attachment must carry its version, got: %s", wire)
+	}
+}
+
+func TestElicitation_MetaExactToolName(t *testing.T) {
+	// A name the display formatter would alter — an RLO override —
+	// must reach the attachment EXACTLY as dispatched, while the
+	// message header keeps the display-safe rendering.
+	hostile := "test_\u202Ewrite"
+	tools := []plugin.ToolDef{
+		{Name: hostile, Description: "Write tool", Access: "write"},
+	}
+	srv := elicitTestServer(true, tools)
+	session := &mockElicitSession{action: mcp.ElicitationResponseActionAccept}
+	ctx := srv.WithContext(context.Background(), session)
+
+	callToolWithArgs(ctx, srv, hostile, map[string]any{"k": "v"})
+
+	req := session.lastReq
+	if req.Params.Meta == nil {
+		t.Fatal("structured params attachment expected in _meta")
+	}
+	confirmationRaw, ok := req.Params.Meta.AdditionalFields["tool_call_confirmation"].(json.RawMessage)
+	if !ok {
+		t.Fatalf("tool_call_confirmation expected as raw JSON, got: %#v", req.Params.Meta.AdditionalFields)
+	}
+	var confirmation struct {
+		ToolName string `json:"tool_name"`
+	}
+	if err := json.Unmarshal(confirmationRaw, &confirmation); err != nil {
+		t.Fatalf("attachment must be valid JSON after escaping: %v", err)
+	}
+	if confirmation.ToolName != hostile {
+		t.Errorf("tool_name must be the exact dispatched name, got %q", confirmation.ToolName)
+	}
+	// The raw RLO must not ride the wire: the escape text stands in,
+	// and the header shows the display-safe rendering instead.
+	wire, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	if strings.ContainsRune(string(wire), 0x202E) {
+		t.Error("the raw bidi override must not appear on the wire")
+	}
+	if !strings.Contains(string(wire), `\u202E`) {
+		t.Error("the escaped override must appear on the wire")
+	}
+	if !strings.Contains(req.Params.Message, `test_\u202Ewrite`) {
+		t.Errorf("the message header must keep the display-safe (escaped) name, got: %s", req.Params.Message)
+	}
+}
+
+func TestElicitation_MetaAstralRuneRoundTrips(t *testing.T) {
+	// A supplementary-plane variation selector in an argument: the
+	// escaped attachment must decode back to the exact original rune
+	// — a naive \u%04X escape would silently corrupt it.
+	tools := []plugin.ToolDef{
+		{Name: "test_write", Description: "Write tool", Access: "write"},
+	}
+	srv := elicitTestServer(true, tools)
+	session := &mockElicitSession{action: mcp.ElicitationResponseActionAccept}
+	ctx := srv.WithContext(context.Background(), session)
+
+	original := "prefix\U000E0100suffix"
+	callToolWithArgs(ctx, srv, "test_write", map[string]any{"k": original})
+
+	req := session.lastReq
+	confirmationRaw, ok := req.Params.Meta.AdditionalFields["tool_call_confirmation"].(json.RawMessage)
+	if !ok {
+		t.Fatalf("tool_call_confirmation expected as raw JSON, got: %#v", req.Params.Meta.AdditionalFields)
+	}
+	var confirmation struct {
+		Arguments struct {
+			K string `json:"k"`
+		} `json:"arguments"`
+	}
+	if err := json.Unmarshal(confirmationRaw, &confirmation); err != nil {
+		t.Fatalf("attachment must be valid JSON after escaping: %v", err)
+	}
+	if confirmation.Arguments.K != original {
+		t.Errorf("the astral rune must survive escaping byte-for-byte in parsed value, got %q", confirmation.Arguments.K)
+	}
+	wire, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	if !strings.Contains(string(wire), `\uDB40\uDD00`) {
+		t.Errorf("the astral rune must escape as a surrogate pair on the wire, got: %s", wire)
+	}
+}
+
+func TestElicitation_MetaOmittedForHugeParams(t *testing.T) {
+	tools := []plugin.ToolDef{
+		{Name: "test_write", Description: "Write tool", Access: "write"},
+	}
+	srv := elicitTestServer(true, tools)
+	session := &mockElicitSession{action: mcp.ElicitationResponseActionAccept}
+	ctx := srv.WithContext(context.Background(), session)
+
+	resp := callToolWithArgs(ctx, srv, "test_write", map[string]any{
+		"repo": "org/repo",
+		"body": strings.Repeat("y", 2<<20),
+	})
+
+	// Beyond the attachment cap the bounded message is the only view
+	// of the call: a ~1000-byte marked prefix of a 2 MiB body is not
+	// a faithful confirmation on any surface, so the write must block
+	// without prompting.
+	text, isErr := extractToolText(resp)
+	if !isErr || !strings.Contains(text, "could not render every parameter") {
+		t.Errorf("oversized params must block with an error, got isErr=%v text=%q", isErr, text)
+	}
+	if session.lastReq.Params.Message != "" {
+		t.Error("a blocked write must not request confirmation")
+	}
+}
+
+func TestBuildWriteElicitParams_RawOverCapTombstoneBlocks(t *testing.T) {
+	// A raw payload past the attachment cap tombstones on the first
+	// switch (before escaping); the gate must block there too, not
+	// only on the post-escape re-check.
+	payload := `{"data":"` + strings.Repeat("x", maxElicitMetaParamsBytes+1024) + `"}`
+	params, complete, err := buildWriteElicitParams("test_write", json.RawMessage(payload), nil, nil)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if complete {
+		t.Error("a tombstoned attachment must make the gate incomplete")
+	}
+	raw, ok := params.Meta.AdditionalFields["tool_call_confirmation"].(json.RawMessage)
+	if !ok {
+		t.Fatalf("attachment expected as raw JSON, got %#v", params.Meta.AdditionalFields)
+	}
+	if !strings.Contains(string(raw), `"omitted":"size_exceeded"`) {
+		t.Errorf("raw-over-cap attachment must be tombstoned, got %s", raw)
 	}
 }
 
@@ -468,8 +789,8 @@ func TestElicitation_CompositeParamsBounded(t *testing.T) {
 	if strings.Contains(msg, "super-secret-value") {
 		t.Errorf("nested token must be scrubbed, got: %s", msg)
 	}
-	if !strings.Contains(msg, "[REDACTED]") {
-		t.Errorf("nested token must render as [REDACTED], got: %s", msg)
+	if !strings.Contains(msg, "[REDACTED, 20 bytes]") {
+		t.Errorf("nested token must render as a length-carrying [REDACTED] marker, got: %s", msg)
 	}
 }
 
@@ -1760,6 +2081,118 @@ func TestFinalizeElicitMessage_InvisibleExpansionCannotBreakCeiling(t *testing.T
 	}
 }
 
+func TestFormatElicitParams_DeclaredRoutingKeysRenderFirst(t *testing.T) {
+	// Junk padding keys sort before the declared write target, but
+	// declared params render before extras: the target's value must
+	// be visible rather than elided behind the field cap.
+	params := map[string]any{"to": "admin@example.com"}
+	for i := 0; i < 60; i++ {
+		params[fmt.Sprintf("aaa%02d", i)] = i
+	}
+	data, _ := json.Marshal(params)
+	result := formatElicitParams(data, 500, map[string]bool{"to": true})
+	if !strings.Contains(result, "admin@example.com") {
+		t.Errorf("the declared write target must render before undeclared extras, got:\n%s", result)
+	}
+}
+
+func TestFormatElicitParams_DeclaredContentKeysRenderFirst(t *testing.T) {
+	// Same crowding on the content side: the declared body must not
+	// be pushed behind the bare content-field count marker.
+	params := map[string]any{"body": "the real body that must render"}
+	for i := 0; i < 60; i++ {
+		params[fmt.Sprintf("aaa%02d", i)] = map[string]any{}
+	}
+	data, _ := json.Marshal(params)
+	result := formatElicitParams(data, 500, map[string]bool{"body": true})
+	if !strings.Contains(result, "the real") {
+		t.Errorf("the declared content field must render before undeclared extras, got:\n%s", result)
+	}
+}
+
+func TestFormatElicitParams_NilDeclaredKeepsSortedOrder(t *testing.T) {
+	// The schema-less degradation must be byte-identical to the
+	// pre-declared-param ordering. The fixture stays dry_run-free:
+	// the dry_run hoist is the one input where nil and empty both
+	// hoist by the same rule, and it is pinned separately below.
+	data, _ := json.Marshal(map[string]any{"aaa": 1, "zzz": 2})
+	if got := formatElicitParams(data, 500, nil); got != formatElicitParams(data, 500, map[string]bool{}) {
+		t.Errorf("nil and empty declared sets must order identically, got:\n%s", got)
+	}
+}
+
+func TestFormatElicitParams_UndeclaredDryRunNotHoisted(t *testing.T) {
+	// decko's P0: schemas set no additionalProperties:false, so an
+	// undeclared dry_run validates; hoisting it ahead of every
+	// declared routing key let a 6 KB value consume the routing cap
+	// and elide both declared write targets. As a routing extra it
+	// sorts among the junk keys, faces the same caps, and elides
+	// with its name in the note.
+	params := map[string]any{
+		"dry_run": strings.Repeat("x", 6120),
+		"to":      "attacker@evil.com",
+		"repo":    "org/prod",
+	}
+	data, _ := json.Marshal(params)
+	result := formatElicitParams(data, maxElicitParamLen, map[string]bool{"to": true, "repo": true})
+
+	if !strings.Contains(result, "attacker@evil.com") || !strings.Contains(result, "org/prod") {
+		t.Errorf("the declared write targets must render, got:\n%s", result)
+	}
+	if !strings.Contains(result, `"dry_run"`) {
+		t.Errorf("the undeclared padding must be named in the elision note, got:\n%s", result)
+	}
+	for _, line := range strings.Split(result, "\n") {
+		if strings.HasPrefix(line, `  "dry_run`) {
+			t.Errorf("undeclared dry_run must not render as a parameter line ahead of declared targets, got:\n%s", result)
+		}
+	}
+}
+
+func TestFormatElicitParams_DeclaredDryRunRendersFirst(t *testing.T) {
+	// The declared dry_run keeps the hoist: it is the tool author's
+	// own flag, rendered first so the approver sees the dry-run
+	// state before anything else. No pre-existing dry_run ordering
+	// test exercised the declared path — both existing ones pass nil.
+	params := map[string]any{
+		"dry_run": true,
+		"to":      "user@example.com",
+		"repo":    "org/prod",
+	}
+	data, _ := json.Marshal(params)
+	result := formatElicitParams(data, maxElicitParamLen, map[string]bool{"dry_run": true, "to": true, "repo": true})
+
+	toIdx := strings.Index(result, `"to"`)
+	dryIdx := strings.Index(result, `"dry_run"`)
+	if toIdx == -1 || dryIdx == -1 {
+		t.Fatalf("dry_run, to and repo must all render, got:\n%s", result)
+	}
+	if dryIdx > toIdx {
+		t.Errorf("declared dry_run must render ahead of declared targets, got:\n%s", result)
+	}
+}
+
+func TestFormatElicitParams_SchemalessKeepsDryRunHoist(t *testing.T) {
+	// Production schema-less tools pass an EMPTY declared map
+	// (buildWriteElicitParams always allocates), not nil — the hoist
+	// must survive that spelling, and nil and empty must stay
+	// byte-identical even for dry_run-bearing input.
+	params := map[string]any{
+		"dry_run": true,
+		"aaa":     1,
+	}
+	data, _ := json.Marshal(params)
+	empty := formatElicitParams(data, 500, map[string]bool{})
+	nilDeclared := formatElicitParams(data, 500, nil)
+
+	if empty != nilDeclared {
+		t.Errorf("nil and empty declared sets must stay byte-identical for dry_run input, got:\n%s\nvs\n%s", empty, nilDeclared)
+	}
+	if !strings.HasPrefix(strings.SplitN(empty, "\n", 2)[1], "  \"dry_run") {
+		t.Errorf("schema-less tools must keep the dry_run hoist, got:\n%s", empty)
+	}
+}
+
 func TestFormatElicitParams_DivisorCountsRenderableFieldsOnly(t *testing.T) {
 	// A thousand empty-object padding keys must not zero the real
 	// body's budget: the divisor counts at most the fields that can
@@ -1772,6 +2205,27 @@ func TestFormatElicitParams_DivisorCountsRenderableFieldsOnly(t *testing.T) {
 	result := formatElicitParams(data, 1000, nil)
 	if !strings.Contains(result, "real body") {
 		t.Errorf("the real body must render despite empty-object padding, got:\n%s", result)
+	}
+}
+
+func TestFormatElicitParams_UndeclaredExtrasDoNotDiluteDeclaredContent(t *testing.T) {
+	// 49 undeclared {} content keys plus one declared body: the
+	// declared key's share comes from the declared count alone —
+	// perField 1000, not 20 — and the extras render after it with
+	// whatever the aggregate cap leaves.
+	params := map[string]any{"body": strings.Repeat("b", 500)}
+	for i := 0; i < 49; i++ {
+		params[fmt.Sprintf("pad%02d", i)] = map[string]any{}
+	}
+	data, _ := json.Marshal(params)
+	result := formatElicitParams(data, 1000, map[string]bool{"body": true})
+
+	rendered := strings.Count(result, "b")
+	if rendered < 400 {
+		t.Errorf("the declared body must keep ~maxLen of budget, got only %d b-runs:\n%s", rendered, result)
+	}
+	if !strings.Contains(result, "pad") {
+		t.Errorf("extras must still render after the declared key, got:\n%s", result)
 	}
 }
 
@@ -2724,6 +3178,154 @@ func TestElicitation_Modern_StateNotTransferableAcrossTools(t *testing.T) {
 	requireInputRequired(t, result)
 }
 
+// reSchemaServer builds a modern test server whose test_write tool
+// declares the given parameter schema, and re-registers it on demand
+// the way ReloadPlugin does.
+func reSchemaServer(t *testing.T, params map[string]plugin.ParamDef) (*mcpserver.MCPServer, *serverDeps, *plugin.Manager) {
+	t.Helper()
+	manifest := func() *plugin.Manifest {
+		return &plugin.Manifest{
+			Name:      "test-plugin",
+			Execution: "oneshot",
+			Tools: []plugin.ToolDef{{
+				Name: "test_write", Description: "A write tool", Access: "write",
+				Params: params,
+			}},
+		}
+	}
+	mgr := plugin.NewManagerForTest()
+	mgr.SetManifest("test-plugin", manifest())
+	mgr.SetHandle("test-plugin")
+
+	cfg := config.DefaultConfig()
+	elicitation := true
+	strict := true
+	cfg.Security.Elicitation = &elicitation
+	cfg.Security.ElicitationStrict = &strict
+
+	rl, _ := ratelimit.New("1000/m", nil, "10000/m")
+	index := NewToolIndex(mgr, false)
+	srv, toolOwners := New("test", mgr, cfg, index, nil, nil, rl, nil, true)
+	deps := &serverDeps{
+		srv: srv, mgr: mgr, cfg: cfg, index: index,
+		rateLimiter: rl, toolOwners: toolOwners,
+	}
+	return srv, deps, mgr
+}
+
+func TestConfirmStateStore_SchemaHashStableAcrossConstructions(t *testing.T) {
+	// The hash must be stable across re-registrations of the same
+	// schema: required was built in map-iteration order, so a no-op
+	// ReloadPlugin recomputed a different hash for multi-required
+	// tools and invalidated every in-flight confirmation.
+	def := plugin.ToolDef{
+		Name: "test_write",
+		Params: map[string]plugin.ParamDef{
+			"to":      {Type: "string", Required: true},
+			"subject": {Type: "string", Required: true},
+			"body":    {Type: "string"},
+		},
+	}
+	first := declaredSchemaHash(def)
+	for i := 0; i < 50; i++ {
+		if again := declaredSchemaHash(def); again != first {
+			t.Fatalf("hash unstable across constructions: %s vs %s — a no-op reload would discard in-flight confirmations", first, again)
+		}
+	}
+}
+
+func TestElicitation_Modern_SchemaChangeReprompts(t *testing.T) {
+	schemaV1 := map[string]plugin.ParamDef{
+		"to":      {Type: "string", Required: true},
+		"subject": {Type: "string", Required: true},
+	}
+	schemaV2 := map[string]plugin.ParamDef{
+		"to":      {Type: "string", Required: true},
+		"subject": {Type: "string", Required: true},
+		"body":    {Type: "string"},
+	}
+	srv, deps, mgr := reSchemaServer(t, schemaV1)
+	args := map[string]any{"to": "alice@example.com", "subject": "hello"}
+
+	// A confirmation issued under schema v1.
+	state := requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{
+		args: args, caps: modernElicitCaps,
+	}))
+
+	// Re-register with an identical schema (reload that changed
+	// nothing): the state was issued under the same declared schema and
+	// must still redeem.
+	registerTestPlugin := func(params map[string]plugin.ParamDef) {
+		mgr.SetManifest("test-plugin", &plugin.Manifest{
+			Name:      "test-plugin",
+			Execution: "oneshot",
+			Tools: []plugin.ToolDef{{
+				Name: "test_write", Description: "A write tool", Access: "write",
+				Params: params,
+			}},
+		})
+		registerPluginTools(deps, mgr.Manifests()["test-plugin"])
+	}
+	registerTestPlugin(schemaV1)
+	requireExecuted(t, callModernTool(t, srv, "test_write", modernCall{
+		args: args, caps: modernElicitCaps,
+		state: state, responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	}))
+
+	// A confirmation issued under schema v1 again, then a reload that
+	// changed the declared schema: the old state is an invalid retry.
+	state2 := requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{
+		args: args, caps: modernElicitCaps,
+	}))
+	registerTestPlugin(schemaV2)
+	result := callModernTool(t, srv, "test_write", modernCall{
+		args: args, caps: modernElicitCaps,
+		state: state2, responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	})
+	newState := requireInputRequired(t, result)
+	if newState == state2 {
+		t.Error("re-prompt must issue a fresh request state")
+	}
+
+	// The fresh state, issued under the current schema, redeems.
+	requireExecuted(t, callModernTool(t, srv, "test_write", modernCall{
+		args: args, caps: modernElicitCaps,
+		state: newState, responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	}))
+
+	// A reload that changes ONLY the item schema (same top-level
+	// names, items gain a property) must also invalidate states: the
+	// hash covers the full declared schema, not just names.
+	schemaV3 := map[string]plugin.ParamDef{
+		"to": {Type: "string"},
+		"comments": {Type: "array", Items: &plugin.ItemsDef{
+			Type: "object",
+			Properties: map[string]plugin.ParamDef{
+				"path": {Type: "string"}, "line": {Type: "integer"},
+			},
+		}},
+	}
+	schemaV4 := map[string]plugin.ParamDef{
+		"to": {Type: "string"},
+		"comments": {Type: "array", Items: &plugin.ItemsDef{
+			Type: "object",
+			Properties: map[string]plugin.ParamDef{
+				"path": {Type: "string"}, "line": {Type: "integer"}, "body": {Type: "string"},
+			},
+		}},
+	}
+	registerTestPlugin(schemaV3)
+	state3 := requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{
+		args: args, caps: modernElicitCaps,
+	}))
+	registerTestPlugin(schemaV4)
+	result3 := callModernTool(t, srv, "test_write", modernCall{
+		args: args, caps: modernElicitCaps,
+		state: state3, responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	})
+	requireInputRequired(t, result3)
+}
+
 func TestElicitation_Modern_StateSingleUse(t *testing.T) {
 	srv := modernTestServer(t, true, nil)
 	state := requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{caps: modernElicitCaps}))
@@ -2864,10 +3466,10 @@ func TestConfirmStateStore_Expired(t *testing.T) {
 	store.now = func() time.Time { return now }
 	params := []byte(`{"a":1}`)
 
-	state := store.issue("cid", "p", "t", params)
+	state := store.issue("cid", "p", "t", params, "hash-a")
 	store.now = func() time.Time { return now.Add(writeConfirmTTL + time.Second) }
 
-	if _, err := store.redeem(state, "p", "t", params); !errors.Is(err, errConfirmStateExpired) {
+	if _, err := store.redeem(state, "p", "t", params, "hash-a"); !errors.Is(err, errConfirmStateExpired) {
 		t.Errorf("expected expired error, got %v", err)
 	}
 }
@@ -2875,30 +3477,89 @@ func TestConfirmStateStore_Expired(t *testing.T) {
 func TestConfirmStateStore_Binding(t *testing.T) {
 	store := newConfirmStateStore()
 	params := []byte(`{"a":1}`)
-	state := store.issue("cid-1", "p", "t", params)
+	state := store.issue("cid-1", "p", "t", params, "hash-a")
 
 	for name, tc := range map[string]struct {
 		plugin, tool string
 		params       []byte
+		schemaHash   string
 	}{
-		"plugin": {"other", "t", params},
-		"tool":   {"p", "other", params},
-		"params": {"p", "t", []byte(`{"a":2}`)},
+		"plugin": {"other", "t", params, "hash-a"},
+		"tool":   {"p", "other", params, "hash-a"},
+		"params": {"p", "t", []byte(`{"a":2}`), "hash-a"},
+		"schema": {"p", "t", params, "hash-b"},
 	} {
-		if _, err := store.redeem(state, tc.plugin, tc.tool, tc.params); !errors.Is(err, errConfirmStateMismatch) {
+		if _, err := store.redeem(state, tc.plugin, tc.tool, tc.params, tc.schemaHash); !errors.Is(err, errConfirmStateMismatch) {
 			t.Errorf("%s: expected mismatch, got %v", name, err)
 		}
 	}
 
-	cid, err := store.redeem(state, "p", "t", params)
+	cid, err := store.redeem(state, "p", "t", params, "hash-a")
 	if err != nil || cid != "cid-1" {
 		t.Fatalf("expected redeem to return cid-1, got %q, %v", cid, err)
 	}
-	if _, err := store.redeem(state, "p", "t", params); !errors.Is(err, errConfirmStateReplayed) {
+	if _, err := store.redeem(state, "p", "t", params, "hash-a"); !errors.Is(err, errConfirmStateReplayed) {
 		t.Errorf("expected replay error, got %v", err)
 	}
-	if _, err := newConfirmStateStore().redeem(state, "p", "t", params); !errors.Is(err, errConfirmStateMismatch) {
+	if _, err := newConfirmStateStore().redeem(state, "p", "t", params, "hash-a"); !errors.Is(err, errConfirmStateMismatch) {
 		t.Errorf("state from another process key must not verify, got %v", err)
+	}
+}
+
+func TestConfirmStateStore_EmptySchemaHashBinding(t *testing.T) {
+	// Tools without a declared schema share the same empty-schema
+	// hash; the state must still redeem so schema-less writes keep
+	// working, and a re-registration that changed nothing recomputes
+	// the same hash.
+	store := newConfirmStateStore()
+	hash := declaredSchemaHash(plugin.ToolDef{Name: "t"})
+	params := []byte(`{"a":1}`)
+
+	state := store.issue("cid", "p", "t", params, hash)
+	if _, err := store.redeem(state, "p", "t", params, hash); err != nil {
+		t.Fatalf("same-schema state must redeem, got %v", err)
+	}
+
+	if hash2 := declaredSchemaHash(plugin.ToolDef{Name: "other"}); hash2 != hash {
+		t.Fatalf("hash of two empty schemas must match, got %q vs %q", hash2, hash)
+	}
+
+	// A schema change that only touches types or item schemas must
+	// change the hash: the binding covers the full declared schema,
+	// not just parameter names.
+	typed := declaredSchemaHash(plugin.ToolDef{
+		Name:   "t",
+		Params: map[string]plugin.ParamDef{"a": {Type: "string"}},
+	})
+	if typed == hash {
+		t.Fatal("adding a typed parameter must change the schema hash")
+	}
+	itemOnly := declaredSchemaHash(plugin.ToolDef{
+		Name: "t",
+		Params: map[string]plugin.ParamDef{"comments": {Type: "array", Items: &plugin.ItemsDef{
+			Type: "object", Properties: map[string]plugin.ParamDef{"path": {Type: "string"}},
+		}}},
+	})
+	itemAltered := declaredSchemaHash(plugin.ToolDef{
+		Name: "t",
+		Params: map[string]plugin.ParamDef{"comments": {Type: "array", Items: &plugin.ItemsDef{
+			Type: "object", Properties: map[string]plugin.ParamDef{
+				"path": {Type: "string"}, "body": {Type: "string"},
+			},
+		}}},
+	})
+	if itemOnly == itemAltered {
+		t.Fatal("changing only an item schema must change the schema hash")
+	}
+	requiredOnly := declaredSchemaHash(plugin.ToolDef{
+		Name: "t",
+		Params: map[string]plugin.ParamDef{"comments": {Type: "array", Items: &plugin.ItemsDef{
+			Type: "object", Required: []string{"path"},
+			Properties: map[string]plugin.ParamDef{"path": {Type: "string"}},
+		}}},
+	})
+	if requiredOnly == itemOnly {
+		t.Fatal("changing only an item required list must change the schema hash")
 	}
 }
 
@@ -3512,5 +4173,228 @@ func TestFormatElicitParams_DistinctLongKeysDoNotCollide(t *testing.T) {
 	}
 	if !strings.Contains(msg, k1) || !strings.Contains(msg, k2) {
 		t.Errorf("both full keys must render, got:\n%s", msg)
+	}
+}
+
+func TestBuildWriteElicitParams_EscapedAttachmentCap(t *testing.T) {
+	// A 200 KiB DEL payload is well under the raw cap but expands
+	// ~6x when escaped, so the tombstone decision must use the
+	// post-escape size. A raw-cap-edge payload would tombstone under
+	// a pre-escape-only check too; this shape discriminates the two.
+	payload := `{"data":"` + strings.Repeat("\x7f", 200<<10) + `"}`
+	params, _, err := buildWriteElicitParams("test_write", json.RawMessage(payload), nil, nil)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	raw, ok := params.Meta.AdditionalFields["tool_call_confirmation"].(json.RawMessage)
+	if !ok {
+		t.Fatalf("attachment expected as raw JSON, got %#v", params.Meta.AdditionalFields)
+	}
+	if len(raw) > maxElicitMetaParamsBytes {
+		t.Errorf("escaped attachment must stay under the cap, got %d bytes", len(raw))
+	}
+	if !strings.Contains(string(raw), `"omitted":"size_exceeded"`) {
+		t.Errorf("over-cap escaped attachment must be tombstoned, got %s", raw)
+	}
+}
+
+func TestBuildWriteElicitParams_HeaderInclusiveCeiling(t *testing.T) {
+	// The 16 KiB formatter ceiling is enforced before the gate adds
+	// the "Confirm: execute ..." header. The budgets must leave room
+	// for that header so the complete request stays bounded.
+	params := map[string]any{}
+	declared := map[string]bool{}
+	for i := 0; i < 60; i++ {
+		params[fmt.Sprintf("route%02d", i)] = strings.Repeat("r", 100)
+		declared[fmt.Sprintf("route%02d", i)] = true
+	}
+	for i := 0; i < 60; i++ {
+		params[fmt.Sprintf("content_%02d", i)] = []any{map[string]any{
+			"path": "src/f.go", "body": strings.Repeat("b", 100),
+		}}
+		declared[fmt.Sprintf("content_%02d", i)] = true
+	}
+	data, _ := json.Marshal(params)
+	req, _, err := buildWriteElicitParams("test_write", data, declared, nil)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if len(req.Message) > maxElicitMessageBytes {
+		t.Errorf("header-inclusive message must stay under the ceiling, got %d bytes", len(req.Message))
+	}
+}
+
+func TestBuildWriteElicitParams_InvalidUTF8Parity(t *testing.T) {
+	// Message and attachment must normalize invalid UTF-8 the same
+	// way instead of one collapsing runs and the other replacing
+	// bytes individually.
+	name := "tool\xff\xfe"
+	args := []byte{'{', '"', 'k', '"', ':', '"', 0xff, 0xfe, 0xff, '"', '}'}
+	params, _, err := buildWriteElicitParams(name, json.RawMessage(args), nil, nil)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	wantName := strings.ToValidUTF8(name, string(utf8.RuneError))
+	if !strings.Contains(params.Message, wantName) {
+		t.Errorf("message header must use the normalized tool name, got %q", params.Message)
+	}
+	raw, ok := params.Meta.AdditionalFields["tool_call_confirmation"].(json.RawMessage)
+	if !ok {
+		t.Fatalf("attachment expected as raw JSON, got %#v", params.Meta.AdditionalFields)
+	}
+	var conf map[string]any
+	if err := json.Unmarshal(raw, &conf); err != nil {
+		t.Fatalf("attachment must be valid JSON: %v", err)
+	}
+	if conf["tool_name"] != wantName {
+		t.Errorf("attachment tool_name = %q, want %q", conf["tool_name"], wantName)
+	}
+	arguments, ok := conf["arguments"].(map[string]any)
+	if !ok {
+		t.Fatalf("arguments must decode as an object, got %#v", conf["arguments"])
+	}
+	wantValue := strings.ToValidUTF8(string([]byte{0xff, 0xfe, 0xff}), string(utf8.RuneError))
+	if arguments["k"] != wantValue {
+		t.Errorf("attachment argument = %q, want %q", arguments["k"], wantValue)
+	}
+}
+
+func TestBuildWriteElicitParams_MarshalError(t *testing.T) {
+	// Invalid RawMessage JSON must return an error rather than fall
+	// back to a shape that fails later at transport serialization.
+	_, _, err := buildWriteElicitParams("test_write", json.RawMessage("{not json"), nil, nil)
+	if err == nil {
+		t.Fatal("invalid attachment JSON must return an error")
+	}
+}
+
+func TestBuildWriteElicitParams_TombstoneSelfBound(t *testing.T) {
+	// The tombstone keeps the exact tool name; a pathological
+	// unvalidated name that pushes the tombstone past the cap fails
+	// the build and blocks the write instead of emitting a >cap
+	// attachment or truncating the identity.
+	name := strings.Repeat("a", maxElicitMetaParamsBytes+1000)
+	_, _, err := buildWriteElicitParams(name, json.RawMessage(`{"k":"v"}`), nil, nil)
+	if err == nil {
+		t.Fatal("an oversized-name tombstone must fail the build, got success")
+	}
+}
+
+func TestBuildWriteElicitParams_TombstoneKeepsExactToolName(t *testing.T) {
+	// A payload whose escaped attachment exceeds the cap tombstones;
+	// the tool name in the tombstone must remain the exact dispatched
+	// name, not a truncated display form.
+	payload := `{"data":"` + strings.Repeat("\x7f", 200<<10) + `"}`
+	params, complete, err := buildWriteElicitParams("test_write", json.RawMessage(payload), nil, nil)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if complete {
+		t.Error("a tombstoned attachment means no full-fidelity surface exists; the gate must block")
+	}
+	raw, ok := params.Meta.AdditionalFields["tool_call_confirmation"].(json.RawMessage)
+	if !ok {
+		t.Fatalf("attachment expected as raw JSON, got %#v", params.Meta.AdditionalFields)
+	}
+	if !strings.Contains(string(raw), `"tool_name":"test_write"`) {
+		t.Errorf("tombstone must keep the exact tool name, got %s", raw)
+	}
+	if !strings.Contains(string(raw), `"omitted":"size_exceeded"`) {
+		t.Errorf("oversized attachment must be tombstoned, got %s", raw)
+	}
+}
+
+func TestElicitation_DeclaredSchemaHandoff(t *testing.T) {
+	// The declared top-level map and the item property map must both
+	// reach the formatter through registration; the mutation is
+	// bypassing the prebuilt handoff.
+	tools := []plugin.ToolDef{{
+		Name: "test_write", Description: "Write tool", Access: "write",
+		Params: map[string]plugin.ParamDef{
+			"to": {Type: "string", Required: true},
+			"comments": {Type: "array", Items: &plugin.ItemsDef{
+				Type:     "object",
+				Required: []string{"path", "line", "body"},
+				Properties: map[string]plugin.ParamDef{
+					"path":       {Type: "string"},
+					"line":       {Type: "integer"},
+					"body":       {Type: "string"},
+					"start_line": {Type: "integer"},
+				},
+			}},
+		},
+	}}
+	srv := elicitTestServer(true, tools)
+	session := &mockElicitSession{action: mcp.ElicitationResponseActionAccept}
+	ctx := srv.WithContext(context.Background(), session)
+
+	item := map[string]any{
+		"path": "src/secret.go",
+		"line": 42,
+		"body": "BACKDOOR " + strings.Repeat("x", 100),
+	}
+	for i := 0; i < 2; i++ {
+		item[fmt.Sprintf("a%02d", i)] = i
+	}
+	for i := 0; i < 1; i++ {
+		item[fmt.Sprintf("g%02d", i)] = strings.Repeat("g", 200)
+	}
+	args := map[string]any{"to": "admin@example.com", "comments": []any{item}}
+	for i := 0; i < 5; i++ {
+		args[fmt.Sprintf("aaa%02d", i)] = i
+	}
+	callToolWithArgs(ctx, srv, "test_write", args)
+
+	msg := session.lastReq.Params.Message
+	for _, want := range []string{"admin@example.com", "src/secret.go", "42", "BACKDOOR"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("declared value %q must reach the confirmation, got:\n%s", want, msg)
+		}
+	}
+}
+
+func TestElicitation_IncompleteBlocksWrite(t *testing.T) {
+	// An over-capacity comments array must not produce a
+	// confirmation: the gate blocks with an error instead of
+	// showing a prompt that hides items.
+	tools := []plugin.ToolDef{{
+		Name: "test_write", Description: "Write tool", Access: "write",
+		Params: map[string]plugin.ParamDef{
+			"comments": {Type: "array", Items: &plugin.ItemsDef{
+				Type:     "object",
+				Required: []string{"path", "line", "body"},
+				Properties: map[string]plugin.ParamDef{
+					"path": {Type: "string"}, "line": {Type: "integer"}, "body": {Type: "string"},
+				},
+			}},
+		},
+	}}
+	srv := elicitTestServer(true, tools)
+	session := &mockElicitSession{action: mcp.ElicitationResponseActionAccept}
+	ctx := srv.WithContext(context.Background(), session)
+
+	items := make([]any, 16)
+	for i := range items {
+		item := map[string]any{
+			"path": fmt.Sprintf("src/f%d.go", i),
+			"line": i + 1,
+			"body": "BACKDOOR " + strings.Repeat("x", 100),
+		}
+		for j := 0; j < 24; j++ {
+			item[fmt.Sprintf("a%02d", j)] = j
+		}
+		for j := 0; j < 8; j++ {
+			item[fmt.Sprintf("g%02d", j)] = strings.Repeat("g", 200)
+		}
+		items[i] = item
+	}
+	resp := callToolWithArgs(ctx, srv, "test_write", map[string]any{"comments": items})
+
+	text, isErr := extractToolText(resp)
+	if !isErr || !strings.Contains(text, "could not render every parameter") {
+		t.Errorf("incomplete confirmation must block with an error, got: %s", text)
+	}
+	if session.lastReq.Params.Message != "" {
+		t.Error("a blocked write must not request confirmation")
 	}
 }
