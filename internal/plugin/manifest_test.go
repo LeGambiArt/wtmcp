@@ -1,11 +1,13 @@
 package plugin
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -430,6 +432,46 @@ func TestParamsSchema(t *testing.T) {
 	}
 	if items["type"] != "string" {
 		t.Errorf("fields items type = %v", items["type"])
+	}
+}
+
+func TestParamsSchemaDeterministicBytes(t *testing.T) {
+	// The marshaled schema must be byte-stable across constructions:
+	// required was built in map-iteration order (randomized per run),
+	// so identical tools produced different schema bytes — and a
+	// different confirm-state schema hash — on every construction.
+	tool := ToolDef{
+		Name: "test",
+		Params: map[string]ParamDef{
+			"bravo":   {Type: "string", Required: true},
+			"alpha":   {Type: "string", Required: true},
+			"charlie": {Type: "string", Required: true},
+			"delta":   {Type: "integer"},
+		},
+	}
+
+	first, err := json.Marshal(tool.ParamsSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ {
+		again, err := json.Marshal(tool.ParamsSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(again) != string(first) {
+			t.Fatalf("schema bytes differ across constructions:\nfirst:  %s\nagain:  %s", first, again)
+		}
+	}
+
+	var doc struct {
+		Required []string `json:"required"`
+	}
+	if err := json.Unmarshal(first, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.IsSorted(doc.Required) {
+		t.Errorf("required must be sorted for determinism, got %v", doc.Required)
 	}
 }
 

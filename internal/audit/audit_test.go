@@ -44,27 +44,27 @@ func TestScrubberFieldNames(t *testing.T) {
 		{
 			name:  "scrub password",
 			input: `{"username":"alice","password":"s3cret"}`,
-			want:  `{"password":"[REDACTED]","username":"alice"}`,
+			want:  `{"password":"[REDACTED, 8 bytes]","username":"alice"}`,
 		},
 		{
 			name:  "scrub api_key",
 			input: `{"api_key":"abc123","query":"test"}`,
-			want:  `{"api_key":"[REDACTED]","query":"test"}`,
+			want:  `{"api_key":"[REDACTED, 8 bytes]","query":"test"}`,
 		},
 		{
 			name:  "case insensitive",
 			input: `{"API_KEY":"abc123","Password":"test"}`,
-			want:  `{"API_KEY":"[REDACTED]","Password":"[REDACTED]"}`,
+			want:  `{"API_KEY":"[REDACTED, 8 bytes]","Password":"[REDACTED, 6 bytes]"}`,
 		},
 		{
 			name:  "substring match",
 			input: `{"jira_token_id":"tok123","name":"test"}`,
-			want:  `{"jira_token_id":"[REDACTED]","name":"test"}`,
+			want:  `{"jira_token_id":"[REDACTED, 8 bytes]","name":"test"}`,
 		},
 		{
 			name:  "nested object",
 			input: `{"config":{"secret":"val"},"name":"test"}`,
-			want:  `{"config":{"secret":"[REDACTED]"},"name":"test"}`,
+			want:  `{"config":{"secret":"[REDACTED, 5 bytes]"},"name":"test"}`,
 		},
 		{
 			name:  "no sensitive fields",
@@ -127,7 +127,8 @@ func TestScrubberValueHeuristics(t *testing.T) {
 			got := s.ScrubJSON(json.RawMessage(tt.input))
 			var obj map[string]any
 			_ = json.Unmarshal(got, &obj)
-			isRedacted := obj["data"] == "[REDACTED]"
+			data, _ := obj["data"].(string)
+			isRedacted := strings.HasPrefix(data, "[REDACTED")
 			if isRedacted != tt.redacted {
 				t.Errorf("redacted=%v, want %v (output: %s)", isRedacted, tt.redacted, got)
 			}
@@ -146,12 +147,12 @@ func TestScrubberArrays(t *testing.T) {
 		{
 			name:  "array of objects with sensitive fields",
 			input: `[{"password":"s3cret","name":"alice"},{"token":"tok123","name":"bob"}]`,
-			want:  `[{"password":"[REDACTED]","name":"alice"},{"token":"[REDACTED]","name":"bob"}]`,
+			want:  `[{"password":"[REDACTED, 8 bytes]","name":"alice"},{"token":"[REDACTED, 8 bytes]","name":"bob"}]`,
 		},
 		{
 			name:  "nested array in object",
 			input: `{"users":[{"password":"s3cret"}]}`,
-			want:  `{"users":[{"password":"[REDACTED]"}]}`,
+			want:  `{"users":[{"password":"[REDACTED, 8 bytes]"}]}`,
 		},
 		{
 			name:  "array without sensitive fields",
@@ -359,10 +360,10 @@ func TestFieldScrubber_SkipsValueHeuristics(t *testing.T) {
 	if err := json.Unmarshal(result, &obj); err != nil {
 		t.Fatalf("failed to unmarshal scrubbed result: %v", err)
 	}
-	if obj["password"] != "[REDACTED]" {
+	if !strings.HasPrefix(obj["password"], "[REDACTED") {
 		t.Errorf("password should be redacted, got: %s", obj["password"])
 	}
-	if obj["api_key"] != "[REDACTED]" {
+	if !strings.HasPrefix(obj["api_key"], "[REDACTED") {
 		t.Errorf("api_key should be redacted, got: %s", obj["api_key"])
 	}
 }
@@ -377,7 +378,7 @@ func TestNewScrubber_StillScrubbsValues(t *testing.T) {
 	if err := json.Unmarshal(result, &obj); err != nil {
 		t.Fatalf("failed to unmarshal: %v", err)
 	}
-	if obj["data"] != "[REDACTED]" {
+	if !strings.HasPrefix(obj["data"], "[REDACTED") {
 		t.Errorf("NewScrubber should redact JWT values, got: %s", obj["data"])
 	}
 }
@@ -393,8 +394,8 @@ func TestScrubberArrayStringValues(t *testing.T) {
 		if err := json.Unmarshal(result, &arr); err != nil {
 			t.Fatalf("unmarshal: %v", err)
 		}
-		if arr[0] != "[REDACTED]" {
-			t.Errorf("expected [REDACTED], got %s", arr[0])
+		if !strings.HasPrefix(arr[0], "[REDACTED") {
+			t.Errorf("expected a redaction marker, got %s", arr[0])
 		}
 	})
 
@@ -408,7 +409,7 @@ func TestScrubberArrayStringValues(t *testing.T) {
 		if arr[0] != "hello" {
 			t.Errorf("safe value changed: %s", arr[0])
 		}
-		if arr[1] != "[REDACTED]" {
+		if !strings.HasPrefix(arr[1], "[REDACTED") {
 			t.Errorf("JWT not redacted: %s", arr[1])
 		}
 		if arr[2] != "world" {
@@ -423,7 +424,7 @@ func TestScrubberArrayStringValues(t *testing.T) {
 		if err := json.Unmarshal(result, &obj); err != nil {
 			t.Fatalf("unmarshal: %v", err)
 		}
-		if obj["tokens"][0] != "[REDACTED]" {
+		if !strings.HasPrefix(obj["tokens"][0], "[REDACTED") {
 			t.Errorf("nested JWT not redacted: %s", obj["tokens"][0])
 		}
 	})

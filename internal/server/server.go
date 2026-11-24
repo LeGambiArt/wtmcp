@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -296,6 +297,49 @@ func New(version string, manager *plugin.Manager, cfg *config.Config, index *Too
 	return srv, toolOwners
 }
 
+// declaredSchemaFromParams builds the gate's declared-key view of a
+// tool schema: top-level parameter names and, for array parameters
+// with object items, the declared item properties. Required-only
+// names are included even when absent from Properties, matching the
+// schema emitter's independent required list.
+func declaredSchemaFromParams(params map[string]plugin.ParamDef) (map[string]bool, map[string]map[string]bool) {
+	top := make(map[string]bool, len(params))
+	items := map[string]map[string]bool{}
+	for name, p := range params {
+		top[name] = true
+		if p.Type != "array" || p.Items == nil {
+			continue
+		}
+		set := map[string]bool{}
+		for k := range p.Items.Properties {
+			set[k] = true
+		}
+		for _, k := range p.Items.Required {
+			set[k] = true
+		}
+		if len(set) > 0 {
+			items[name] = set
+		}
+	}
+	return top, items
+}
+
+// declaredSchemaHash fingerprints the FULL declared schema of a
+// tool — parameter names, types, required flags, defaults, enums,
+// and item schemas alike. It binds multi round-trip confirmation
+// state to the registration that issued it, so a reload that changes
+// the schema in any way cannot redeem a state minted under the old
+// one. encoding/json sorts map keys, so the hash is stable across
+// construction order. The marshal cannot fail: ParamsSchema builds
+// the map from JSON-decoded manifest values, which are always
+// marshalable — a silent-error drop here would degrade the hash to
+// a constant and silently disable the reload binding, which is why
+// the infallibility is stated rather than checked.
+func declaredSchemaHash(def plugin.ToolDef) string {
+	payload, _ := json.Marshal(def.ParamsSchema())
+	return fmt.Sprintf("%x", sha256.Sum256(payload))
+}
+
 func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 	progressive := deps.cfg.Tools.Discovery == "progressive"
 	readOnly := deps.cfg.ReadOnly
@@ -316,6 +360,8 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 
 		toolName := toolDef.Name
 		plugName := manifest.Name
+		declaredTop, declaredItems := declaredSchemaFromParams(toolDef.Params)
+		declaredHash := declaredSchemaHash(toolDef)
 
 		if excludedTools[toolName] {
 			log.Printf("WARNING: tool %q from plugin %q skipped: reserved management tool name", toolName, plugName)
@@ -448,7 +494,7 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 				var proceed bool
 				ctx, elicitResult, proceed = handleWriteElicitation(
 					ctx, srv, req, toolName, plugName, params,
-					elicitationStrict, auditor)
+					declaredTop, declaredItems, declaredHash, elicitationStrict, auditor)
 				if !proceed {
 					if elicitResult.NeedsInput() {
 						inputRequired = true

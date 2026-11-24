@@ -408,16 +408,31 @@ func (s *Scrubber) ScrubJSON(data json.RawMessage) json.RawMessage {
 	return data
 }
 
+// redactionMarker replaces a redacted value with a marker carrying
+// the raw JSON byte length of what was hidden. A confirmation or
+// audit record that shows only "[REDACTED]" cannot tell a 3-byte
+// flag from a megabyte blob; the byte count restores the magnitude
+// without restoring the secret. Word-level redaction inside a still-
+// visible value keeps the plain marker — the surrounding value is
+// itself the magnitude.
+func redactionMarker(val json.RawMessage) json.RawMessage {
+	m, err := json.Marshal(fmt.Sprintf("[REDACTED, %d bytes]", len(val)))
+	if err != nil {
+		return json.RawMessage(`"[REDACTED]"`)
+	}
+	return m
+}
+
 func (s *Scrubber) scrubObject(obj map[string]json.RawMessage, original json.RawMessage) json.RawMessage {
 	changed := false
 	for key, val := range obj {
 		if s.isSensitive(key) {
-			obj[key] = json.RawMessage(`"[REDACTED]"`)
+			obj[key] = redactionMarker(val)
 			changed = true
 			continue
 		}
 		if s.scrubValues && s.isSensitiveValue(val) {
-			obj[key] = json.RawMessage(`"[REDACTED]"`)
+			obj[key] = redactionMarker(val)
 			changed = true
 			continue
 		}
@@ -443,7 +458,7 @@ func (s *Scrubber) scrubArray(arr []json.RawMessage, original json.RawMessage) j
 	changed := false
 	for i, elem := range arr {
 		if s.scrubValues && s.isSensitiveValue(elem) {
-			arr[i] = json.RawMessage(`"[REDACTED]"`)
+			arr[i] = redactionMarker(elem)
 			changed = true
 			continue
 		}
