@@ -174,7 +174,7 @@ func buildWriteElicitParams(toolName string, scrubbedParams []byte) mcp.Elicitat
 		Mode: mcp.ElicitationModeForm,
 		Message: fmt.Sprintf(
 			"Confirm: execute %s?\n\nParameters:\n%s",
-			toolName, formatElicitParams(scrubbedParams, maxElicitParamLen)),
+			formatElicitToolName(toolName), formatElicitParams(scrubbedParams, maxElicitParamLen)),
 		RequestedSchema: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{},
