@@ -319,9 +319,13 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 			if !isRead && elicitation && !isDryRun {
 				var elicitResult *mcp.CallToolResult
 				var proceed bool
+				declaredKeys := make([]string, 0, len(toolDef.Params))
+				for k := range toolDef.Params {
+					declaredKeys = append(declaredKeys, k)
+				}
 				ctx, elicitResult, proceed = handleWriteElicitation(
 					ctx, srv, req, toolName, plugName, params,
-					elicitationStrict, auditor)
+					declaredKeys, elicitationStrict, auditor)
 				if !proceed {
 					if elicitResult.NeedsInput() {
 						inputRequired = true

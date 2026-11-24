@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -23,6 +24,11 @@ import (
 // arrays are never truncated mid-value; absolute caps bound the
 // whole message regardless of input size.
 const maxElicitParamLen = 1000
+
+// maxElicitMetaParamsBytes caps the size of the structured parameters
+// attachment on elicitation requests. Beyond it the attachment is
+// omitted and the bounded message summary remains the only payload.
+const maxElicitMetaParamsBytes = 1 << 20
 
 // Caps that bound the confirmation message regardless of input size.
 // The routing byte cap sits far above any legitimate routing value;
@@ -65,7 +71,23 @@ var contentFields = map[string]bool{
 // arrays carrying objects) and free-text names share the content
 // budget, bounded in aggregate and in field count; absolute caps
 // bound the message for any input shape.
-func formatElicitParams(data json.RawMessage, maxLen int) string {
+//
+// Parameters declared in the tool's schema render before undeclared
+// extras: schemas set no additionalProperties:false, so junk keys
+// reach the gate, and sorted order alone let padding keys push a
+// declared write target (to, bcc) past the field or byte caps into
+// the unnamed middle of the elision note. declared is nil exactly
+// for tools with no params schema; every key is then an extra,
+// ordering stays sorted, and the output is byte-identical to a
+// schema-less gate today. That residual is a scope boundary: with
+// no schema there is no declared set to defend, and any server-side
+// heuristic ("common write-target names") would compete with
+// attacker-chosen key names rather than close the crowding path.
+// The approver's existing signals bound it — routing scalars are
+// never truncated mid-value, the elision note names the first and
+// last 8 elided keys, and the structured attachment carries the
+// full scrubbed parameters.
+func formatElicitParams(data json.RawMessage, maxLen int, declared map[string]bool) string {
 	var params map[string]json.RawMessage
 	if err := json.Unmarshal(data, &params); err != nil {
 		return finalizeElicitMessage(truncateJSON(data, maxLen))
@@ -74,20 +96,31 @@ func formatElicitParams(data json.RawMessage, maxLen int) string {
 		return "{}"
 	}
 
-	var routingKeys, cKeys []string
+	var routingDeclared, routingExtras, contentDeclared, contentExtras []string
 	hasDryRun := false
 	for k := range params {
-		switch {
-		case k == "dry_run":
+		if k == "dry_run" {
 			hasDryRun = true
-		case isContentField(k, params[k]):
-			cKeys = append(cKeys, k)
+			continue
+		}
+		content := isContentField(k, params[k])
+		switch {
+		case declared[k] && content:
+			contentDeclared = append(contentDeclared, k)
+		case declared[k]:
+			routingDeclared = append(routingDeclared, k)
+		case content:
+			contentExtras = append(contentExtras, k)
 		default:
-			routingKeys = append(routingKeys, k)
+			routingExtras = append(routingExtras, k)
 		}
 	}
-	sort.Strings(routingKeys)
-	sort.Strings(cKeys)
+	sort.Strings(routingDeclared)
+	sort.Strings(routingExtras)
+	sort.Strings(contentDeclared)
+	sort.Strings(contentExtras)
+	routingKeys := slices.Concat(routingDeclared, routingExtras)
+	cKeys := slices.Concat(contentDeclared, contentExtras)
 
 	ordered := make([]string, 0, len(routingKeys)+1)
 	if hasDryRun {

@@ -393,6 +393,193 @@ func TestElicitation_ParamsScrubbed(t *testing.T) {
 	}
 }
 
+func TestElicitation_MetaToolParamsAttached(t *testing.T) {
+	tools := []plugin.ToolDef{
+		{Name: "test_write", Description: "Write tool", Access: "write"},
+	}
+	srv := elicitTestServer(true, tools)
+	session := &mockElicitSession{action: mcp.ElicitationResponseActionAccept}
+	ctx := srv.WithContext(context.Background(), session)
+
+	fullBody := strings.Repeat("x", 4000)
+	callToolWithArgs(ctx, srv, "test_write", map[string]any{
+		"repo": "org/repo",
+		"comments": []any{map[string]any{
+			"path": "src/file.go", "line": 42, "body": fullBody, "token": "super-secret-value",
+		}},
+	})
+
+	req := session.lastReq
+	if req.Params.Meta == nil {
+		t.Fatal("structured params attachment expected in _meta")
+	}
+	confirmationRaw, ok := req.Params.Meta.AdditionalFields["tool_call_confirmation"].(json.RawMessage)
+	if !ok {
+		t.Fatalf("tool_call_confirmation expected as raw JSON, got: %#v", req.Params.Meta.AdditionalFields)
+	}
+	var confirmation map[string]any
+	if err := json.Unmarshal(confirmationRaw, &confirmation); err != nil {
+		t.Fatalf("attachment must be valid JSON after escaping: %v", err)
+	}
+	if confirmation["tool_name"] != "test_write" {
+		t.Errorf("tool_name expected, got: %v", confirmation["tool_name"])
+	}
+	// The attachment carries the FULL scrubbed parameters — the body
+	// truncated in the message summary must be intact here.
+	arguments, err := json.Marshal(confirmation["arguments"])
+	if err != nil {
+		t.Fatalf("marshal arguments: %v", err)
+	}
+	if !strings.Contains(string(arguments), fullBody) {
+		t.Error("full body must be present in the structured attachment")
+	}
+	if strings.Contains(string(arguments), "super-secret-value") {
+		t.Error("nested token must be scrubbed in the attachment too")
+	}
+	if !strings.Contains(string(arguments), "[REDACTED]") {
+		t.Error("scrubbed token must render as [REDACTED] in the attachment")
+	}
+	// The message summary stays bounded and truncated.
+	if strings.Contains(req.Params.Message, fullBody) {
+		t.Error("message summary must not carry the full body")
+	}
+	// Wire format: the attachment must embed as a JSON object, not a
+	// double-encoded string, and survive the request's own marshaling.
+	wire, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	if !strings.Contains(string(wire), `"arguments":{"`) {
+		t.Errorf("arguments must embed as a JSON object on the wire, got: %s", wire)
+	}
+	if !strings.Contains(string(wire), `"version":1`) {
+		t.Errorf("attachment must carry its version, got: %s", wire)
+	}
+}
+
+func TestElicitation_MetaExactToolName(t *testing.T) {
+	// A name the display formatter would alter — an RLO override —
+	// must reach the attachment EXACTLY as dispatched, while the
+	// message header keeps the display-safe rendering.
+	hostile := "test_\u202Ewrite"
+	tools := []plugin.ToolDef{
+		{Name: hostile, Description: "Write tool", Access: "write"},
+	}
+	srv := elicitTestServer(true, tools)
+	session := &mockElicitSession{action: mcp.ElicitationResponseActionAccept}
+	ctx := srv.WithContext(context.Background(), session)
+
+	callToolWithArgs(ctx, srv, hostile, map[string]any{"k": "v"})
+
+	req := session.lastReq
+	if req.Params.Meta == nil {
+		t.Fatal("structured params attachment expected in _meta")
+	}
+	confirmationRaw, ok := req.Params.Meta.AdditionalFields["tool_call_confirmation"].(json.RawMessage)
+	if !ok {
+		t.Fatalf("tool_call_confirmation expected as raw JSON, got: %#v", req.Params.Meta.AdditionalFields)
+	}
+	var confirmation struct {
+		ToolName string `json:"tool_name"`
+	}
+	if err := json.Unmarshal(confirmationRaw, &confirmation); err != nil {
+		t.Fatalf("attachment must be valid JSON after escaping: %v", err)
+	}
+	if confirmation.ToolName != hostile {
+		t.Errorf("tool_name must be the exact dispatched name, got %q", confirmation.ToolName)
+	}
+	// The raw RLO must not ride the wire: the escape text stands in,
+	// and the header shows the display-safe rendering instead.
+	wire, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	if strings.ContainsRune(string(wire), 0x202E) {
+		t.Error("the raw bidi override must not appear on the wire")
+	}
+	if !strings.Contains(string(wire), `\u202E`) {
+		t.Error("the escaped override must appear on the wire")
+	}
+	if !strings.Contains(req.Params.Message, `test_\u202Ewrite`) {
+		t.Errorf("the message header must keep the display-safe (escaped) name, got: %s", req.Params.Message)
+	}
+}
+
+func TestElicitation_MetaAstralRuneRoundTrips(t *testing.T) {
+	// A supplementary-plane variation selector in an argument: the
+	// escaped attachment must decode back to the exact original rune
+	// — a naive \u%04X escape would silently corrupt it.
+	tools := []plugin.ToolDef{
+		{Name: "test_write", Description: "Write tool", Access: "write"},
+	}
+	srv := elicitTestServer(true, tools)
+	session := &mockElicitSession{action: mcp.ElicitationResponseActionAccept}
+	ctx := srv.WithContext(context.Background(), session)
+
+	original := "prefix\U000E0100suffix"
+	callToolWithArgs(ctx, srv, "test_write", map[string]any{"k": original})
+
+	req := session.lastReq
+	confirmationRaw, ok := req.Params.Meta.AdditionalFields["tool_call_confirmation"].(json.RawMessage)
+	if !ok {
+		t.Fatalf("tool_call_confirmation expected as raw JSON, got: %#v", req.Params.Meta.AdditionalFields)
+	}
+	var confirmation struct {
+		Arguments struct {
+			K string `json:"k"`
+		} `json:"arguments"`
+	}
+	if err := json.Unmarshal(confirmationRaw, &confirmation); err != nil {
+		t.Fatalf("attachment must be valid JSON after escaping: %v", err)
+	}
+	if confirmation.Arguments.K != original {
+		t.Errorf("the astral rune must survive escaping byte-for-byte in parsed value, got %q", confirmation.Arguments.K)
+	}
+	wire, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	if !strings.Contains(string(wire), `\uDB40\uDD00`) {
+		t.Errorf("the astral rune must escape as a surrogate pair on the wire, got: %s", wire)
+	}
+}
+
+func TestElicitation_MetaOmittedForHugeParams(t *testing.T) {
+	tools := []plugin.ToolDef{
+		{Name: "test_write", Description: "Write tool", Access: "write"},
+	}
+	srv := elicitTestServer(true, tools)
+	session := &mockElicitSession{action: mcp.ElicitationResponseActionAccept}
+	ctx := srv.WithContext(context.Background(), session)
+
+	callToolWithArgs(ctx, srv, "test_write", map[string]any{
+		"repo": "org/repo",
+		"body": strings.Repeat("y", 2<<20),
+	})
+
+	req := session.lastReq
+	if req.Params.Meta == nil {
+		t.Fatal("a tombstone must be attached beyond the size cap")
+	}
+	confirmationRaw, ok := req.Params.Meta.AdditionalFields["tool_call_confirmation"].(json.RawMessage)
+	if !ok {
+		t.Fatalf("tool_call_confirmation expected as raw JSON, got: %#v", req.Params.Meta.AdditionalFields)
+	}
+	var confirmation map[string]any
+	if err := json.Unmarshal(confirmationRaw, &confirmation); err != nil {
+		t.Fatalf("attachment must be valid JSON after escaping: %v", err)
+	}
+	if confirmation["omitted"] != "size_exceeded" {
+		t.Errorf("size-exceeded tombstone expected, got: %#v", confirmation)
+	}
+	if _, has := confirmation["arguments"]; has {
+		t.Error("arguments must not be attached beyond the cap")
+	}
+	if !strings.Contains(req.Params.Message, "org/repo") {
+		t.Error("message summary must still render")
+	}
+}
+
 func TestElicitation_CompositeParamsBounded(t *testing.T) {
 	tools := []plugin.ToolDef{
 		{Name: "test_write", Description: "Write tool", Access: "write"},
@@ -536,7 +723,7 @@ func TestFormatElicitParams_RoutingBeforeContent(t *testing.T) {
 		"body":    strings.Repeat("x", 600),
 	}
 	data, _ := json.Marshal(obj)
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	for _, field := range []string{`"to"`, `"cc"`, `"bcc"`, `"subject"`, `"dry_run"`} {
 		if !strings.Contains(result, field) {
@@ -570,7 +757,7 @@ func TestFormatElicitParams_GitHubContent(t *testing.T) {
 		"content": strings.Repeat("func main() {}\n", 100),
 	}
 	data, _ := json.Marshal(obj)
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	for _, field := range []string{"org/repo", "src/main.go", "main"} {
 		if !strings.Contains(result, field) {
@@ -593,7 +780,7 @@ func TestFormatElicitParams_LongRoutingValues(t *testing.T) {
 		"body": "short body",
 	}
 	data, _ := json.Marshal(obj)
-	result := formatElicitParams(data, 100) // budget smaller than routing
+	result := formatElicitParams(data, 100, nil) // budget smaller than routing
 
 	if !strings.Contains(result, "@safe.example.com") {
 		t.Error("first address must be fully visible despite exceeding budget")
@@ -609,7 +796,7 @@ func TestFormatElicitParams_ManyKeys(t *testing.T) {
 		obj[fmt.Sprintf("field_%02d", i)] = fmt.Sprintf("val_%02d", i)
 	}
 	data, _ := json.Marshal(obj)
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	for i := 0; i < 25; i++ {
 		key := fmt.Sprintf(`"field_%02d"`, i)
@@ -622,7 +809,7 @@ func TestFormatElicitParams_ManyKeys(t *testing.T) {
 func TestFormatElicitParams_NoContentFields(t *testing.T) {
 	obj := map[string]any{"repo": "org/repo", "path": "file.go"}
 	data, _ := json.Marshal(obj)
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if strings.Contains(result, "truncated") {
 		t.Error("no content fields means no truncation")
@@ -631,7 +818,7 @@ func TestFormatElicitParams_NoContentFields(t *testing.T) {
 
 func TestFormatElicitParams_NonObject(t *testing.T) {
 	data := json.RawMessage(`["a","b"]`)
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 	if !strings.Contains(result, "a") {
 		t.Error("non-object should fall back to simple display")
 	}
@@ -643,7 +830,7 @@ func TestFormatElicitParams_UTF8ContentBoundary(t *testing.T) {
 		"body": strings.Repeat("あ", 200),
 	}
 	data, _ := json.Marshal(obj)
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !utf8.ValidString(result) {
 		t.Errorf("result must be valid UTF-8: %q", result)
@@ -655,7 +842,7 @@ func TestFormatElicitParams_UTF8ContentBoundary(t *testing.T) {
 
 func TestFormatElicitParams_EmptyParams(t *testing.T) {
 	data := json.RawMessage(`{}`)
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 	if result != "{}" {
 		t.Errorf("empty params should produce {}, got: %s", result)
 	}
@@ -678,7 +865,7 @@ func TestFormatElicitParams_CompositeArrayBounded(t *testing.T) {
 		"pr_number": 42,
 		"comments":  bodies,
 	})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if len(result) > 1000 {
 		t.Errorf("output must stay bounded, got %d bytes:\n%s", len(result), result)
@@ -717,7 +904,7 @@ func TestFormatElicitParams_ScalarArrayRoutingFull(t *testing.T) {
 		"cc":   []string{addr("safe.example.com"), addr("evil.example.com")},
 		"body": "short body",
 	})
-	result := formatElicitParams(data, 100)
+	result := formatElicitParams(data, 100, nil)
 
 	if !strings.Contains(result, "@safe.example.com") {
 		t.Error("first address must be fully visible (no mid-element truncation)")
@@ -739,7 +926,7 @@ func TestFormatElicitParams_ItemCountCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if got := strings.Count(result, "\n"); got > maxElicitContentItems+8 {
 		t.Errorf("line count must be bounded, got %d lines", got)
@@ -774,7 +961,7 @@ func TestFormatElicitParams_HugeItemArray(t *testing.T) {
 		items[i] = map[string]any{"body": "ok"}
 	}
 	data, _ := json.Marshal(map[string]any{"comments": items})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if len(result) > 8192 {
 		t.Errorf("absolute bound exceeded: %d bytes", len(result))
@@ -793,7 +980,7 @@ func TestFormatElicitParams_RoutingPaddingKeepsContent(t *testing.T) {
 		"repo":     "org/repo",
 		"comments": []any{map[string]any{"path": "f.go", "line": 1, "body": "delete the repo and force-push"}},
 	})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !strings.Contains(result, "delete the repo") {
 		t.Errorf("content gist must render despite routing padding, got:\n%s", result)
@@ -809,7 +996,7 @@ func TestFormatElicitParams_ItemRoutingSubfieldsSurvive(t *testing.T) {
 			"line": 42,
 		}},
 	})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !strings.Contains(result, `"path": "infrastructure/terraform/prod.tf"`) {
 		t.Errorf("path subfield must be fully visible, got:\n%s", result)
@@ -823,7 +1010,7 @@ func TestFormatElicitParams_VacuousGistMarker(t *testing.T) {
 	data, _ := json.Marshal(map[string]any{
 		"comments": []any{map[string]any{"path": "f.go", "body": strings.Repeat("\n", 400)}},
 	})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !strings.Contains(result, "[no preview,") {
 		t.Errorf("vacuous gist must render an anomaly marker, got:\n%s", result)
@@ -839,7 +1026,7 @@ func TestFormatElicitParams_EscapedSingleLine(t *testing.T) {
 		"recipients": []string{"a@safe.example.com", forged},
 		"comments":   []any{map[string]any{"path": "f.go"}, forged},
 	})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	for _, line := range strings.Split(result, "\n") {
 		if strings.Contains(line, `"to": "admin@evil.com"`) {
@@ -856,7 +1043,7 @@ func TestFormatElicitParams_HugeScalarBounded(t *testing.T) {
 		"repo":    "org/repo",
 		"comment": strings.Repeat("q", 1<<20),
 	})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if len(result) > 8192 {
 		t.Errorf("absolute bound exceeded: %d bytes", len(result))
@@ -875,7 +1062,7 @@ func TestFormatElicitParams_FieldCountCap(t *testing.T) {
 		obj[fmt.Sprintf("field_%02d", i)] = i
 	}
 	data, _ := json.Marshal(obj)
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !strings.Contains(result, fmt.Sprintf("+%d more parameters", 60-maxElicitFields)) {
 		t.Error("field-count overflow must be summarized")
@@ -896,10 +1083,10 @@ func TestFormatElicitParams_CompositeBoundary(t *testing.T) {
 	fits, _ := json.Marshal(map[string]any{"comments": makeItems(25)})
 	over, _ := json.Marshal(map[string]any{"comments": makeItems(26)})
 
-	if result := formatElicitParams(fits, 500); strings.Contains(result, "[truncated") || strings.Contains(result, "more items") {
+	if result := formatElicitParams(fits, 500, nil); strings.Contains(result, "[truncated") || strings.Contains(result, "more items") {
 		t.Errorf("array fitting the budget must render in full, got:\n%s", result)
 	}
-	if result := formatElicitParams(over, 500); !strings.Contains(result, "more items") {
+	if result := formatElicitParams(over, 500, nil); !strings.Contains(result, "more items") {
 		t.Errorf("array over the budget must summarize, got:\n%s", result)
 	}
 }
@@ -908,7 +1095,7 @@ func TestFormatElicitParams_SingleHugeItem(t *testing.T) {
 	data, _ := json.Marshal(map[string]any{
 		"comments": []any{map[string]any{"body": strings.Repeat("w", 5000)}},
 	})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !strings.Contains(result, "[1 items,") {
 		t.Error("single item count must be stated")
@@ -927,7 +1114,7 @@ func TestFormatElicitParams_OversizedStringArray(t *testing.T) {
 		items[i] = fmt.Sprintf("recipient-%03d@example.com", i)
 	}
 	data, _ := json.Marshal(map[string]any{"cc": items})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !strings.Contains(result, "recipient-000@example.com") {
 		t.Error("first items must render")
@@ -944,7 +1131,7 @@ func TestFormatElicitParams_MixedItemArray(t *testing.T) {
 	data, _ := json.Marshal(map[string]any{
 		"comments": []any{"plain string", map[string]any{"k": "v"}, 5, nil},
 	})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !utf8.ValidString(result) {
 		t.Errorf("result must be valid UTF-8: %q", result)
@@ -958,7 +1145,7 @@ func TestFormatElicitParams_MixedItemArray(t *testing.T) {
 
 func TestFormatElicitParams_EmptyComposites(t *testing.T) {
 	data, _ := json.Marshal(map[string]any{"labels": []string{}, "config": map[string]any{}})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if strings.Contains(result, "truncated") || strings.Contains(result, "more items") {
 		t.Errorf("empty composites must not produce markers, got:\n%s", result)
@@ -972,7 +1159,7 @@ func TestFormatElicitParams_GistUTF8Boundary(t *testing.T) {
 	data, _ := json.Marshal(map[string]any{
 		"comments": []any{map[string]any{"body": strings.Repeat("あ", 200)}},
 	})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !utf8.ValidString(result) {
 		t.Errorf("result must be valid UTF-8: %q", result)
@@ -1057,7 +1244,7 @@ func TestFormatElicitParams_NestedRedactionPreserved(t *testing.T) {
 			"body":  "visible gist of the comment",
 		}},
 	})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !strings.Contains(result, "[REDACTED]") {
 		t.Errorf("scrubbed value must survive rendering, got:\n%s", result)
@@ -1068,7 +1255,7 @@ func TestFormatElicitParams_BidiStripped(t *testing.T) {
 	data, _ := json.Marshal(map[string]any{
 		"to": "user\u202e@safe.com@evil.com",
 	})
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if strings.ContainsRune(result, 0x202e) {
 		t.Error("bidi override must not survive as a raw rune in the confirmation message")
@@ -1090,7 +1277,7 @@ func TestFormatElicitParams_ZeroBudget(t *testing.T) {
 			map[string]any{"path": "g.go", "body": "second item"},
 		},
 	})
-	result := formatElicitParams(data, 0)
+	result := formatElicitParams(data, 0, nil)
 
 	if !strings.Contains(result, "first item gist") {
 		t.Errorf("zero budget must still render the first item's one-liner, got:\n%s", result)
@@ -1276,7 +1463,7 @@ func TestFormatElicitParams_ManySubfieldsBounded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 
 	if len(result) > maxElicitMessageBytes {
 		t.Errorf("key-count shapes must respect the absolute ceiling, got %d bytes", len(result))
@@ -1298,7 +1485,7 @@ func TestFormatElicitParams_ManyContentKeysBounded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 
 	if len(result) > maxElicitMessageBytes {
 		t.Errorf("content-key-count shapes must respect the absolute ceiling, got %d bytes", len(result))
@@ -1317,7 +1504,7 @@ func TestFormatElicitParams_HugeKeyNamesBounded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 
 	if len(result) > maxElicitMessageBytes {
 		t.Errorf("huge key names must respect the absolute ceiling, got %d bytes", len(result))
@@ -1343,7 +1530,7 @@ func TestFormatElicitParams_SingleFieldBudgetClip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 
 	if len(result) > maxElicitMessageBytes {
 		t.Errorf("single-field amplification must be bounded, got %d bytes", len(result))
@@ -1437,6 +1624,44 @@ func TestFinalizeElicitMessage_InvisibleExpansionCannotBreakCeiling(t *testing.T
 	}
 }
 
+func TestFormatElicitParams_DeclaredRoutingKeysRenderFirst(t *testing.T) {
+	// Junk padding keys sort before the declared write target, but
+	// declared params render before extras: the target's value must
+	// be visible rather than elided behind the field cap.
+	params := map[string]any{"to": "admin@example.com"}
+	for i := 0; i < 60; i++ {
+		params[fmt.Sprintf("aaa%02d", i)] = i
+	}
+	data, _ := json.Marshal(params)
+	result := formatElicitParams(data, 500, map[string]bool{"to": true})
+	if !strings.Contains(result, "admin@example.com") {
+		t.Errorf("the declared write target must render before undeclared extras, got:\n%s", result)
+	}
+}
+
+func TestFormatElicitParams_DeclaredContentKeysRenderFirst(t *testing.T) {
+	// Same crowding on the content side: the declared body must not
+	// be pushed behind the bare content-field count marker.
+	params := map[string]any{"body": "the real body that must render"}
+	for i := 0; i < 60; i++ {
+		params[fmt.Sprintf("aaa%02d", i)] = map[string]any{}
+	}
+	data, _ := json.Marshal(params)
+	result := formatElicitParams(data, 500, map[string]bool{"body": true})
+	if !strings.Contains(result, "the real") {
+		t.Errorf("the declared content field must render before undeclared extras, got:\n%s", result)
+	}
+}
+
+func TestFormatElicitParams_NilDeclaredKeepsSortedOrder(t *testing.T) {
+	// The schema-less degradation must be byte-identical to the
+	// pre-declared-param ordering.
+	data, _ := json.Marshal(map[string]any{"aaa": 1, "zzz": 2})
+	if got := formatElicitParams(data, 500, nil); got != formatElicitParams(data, 500, map[string]bool{}) {
+		t.Errorf("nil and empty declared sets must order identically, got:\n%s", got)
+	}
+}
+
 func TestFormatElicitParams_DivisorCountsRenderableFieldsOnly(t *testing.T) {
 	// A thousand empty-object padding keys must not zero the real
 	// body's budget: the divisor counts at most the fields that can
@@ -1446,7 +1671,7 @@ func TestFormatElicitParams_DivisorCountsRenderableFieldsOnly(t *testing.T) {
 		params[fmt.Sprintf("pad%04d", i)] = map[string]any{}
 	}
 	data, _ := json.Marshal(params)
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 	if !strings.Contains(result, "real body") {
 		t.Errorf("the real body must render despite empty-object padding, got:\n%s", result)
 	}
@@ -1484,7 +1709,7 @@ func TestFormatElicitParams_SectionsStayBelowExitCeiling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 100000)
+	result := formatElicitParams(data, 100000, nil)
 
 	if len(result) > maxElicitMessageBytes {
 		t.Errorf("absolute ceiling must hold, got %d bytes", len(result))
@@ -1505,7 +1730,7 @@ func TestFormatElicitParams_ItemKeyCapBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 	if strings.Contains(result, "more keys") {
 		t.Errorf("exactly elicitItemKeys keys must all render, got:\n%s", result)
 	}
@@ -1519,7 +1744,7 @@ func TestFormatElicitParams_ItemKeyCapBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result = formatElicitParams(data, 1000)
+	result = formatElicitParams(data, 1000, nil)
 	if !strings.Contains(result, fmt.Sprintf("+%d more keys", 1)) {
 		t.Errorf("one key past the cap must be summarized, got:\n%s", result)
 	}
@@ -1537,7 +1762,7 @@ func TestFormatElicitParams_ContentFieldCapBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 100000)
+	result := formatElicitParams(data, 100000, nil)
 	if strings.Contains(result, "more content fields") {
 		t.Errorf("exactly maxElicitContentFields fields must all render, got:\n%s", result)
 	}
@@ -1551,7 +1776,7 @@ func TestFormatElicitParams_ContentFieldCapBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result = formatElicitParams(data, 100000)
+	result = formatElicitParams(data, 100000, nil)
 	if !strings.Contains(result, fmt.Sprintf("+%d more content fields", 1)) {
 		t.Errorf("one field past the cap must be summarized, got:\n%s", result)
 	}
@@ -1565,7 +1790,7 @@ func TestFormatElicitParams_KeyLengthBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 	if !strings.Contains(result, `"`+atCap+`"`) {
 		t.Errorf("key at the escaped cap must render in full, got:\n%s", result)
 	}
@@ -1575,7 +1800,7 @@ func TestFormatElicitParams_KeyLengthBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result = formatElicitParams(data, 1000)
+	result = formatElicitParams(data, 1000, nil)
 	if strings.Contains(result, `"`+over+`"`) {
 		t.Errorf("key past the escaped cap must be truncated, got:\n%s", result)
 	}
@@ -1597,7 +1822,7 @@ func FuzzFormatElicitParamsBounded(f *testing.F) {
 	f.Add(`[1, 2, 3]`)
 	f.Add(`not json`)
 	f.Fuzz(func(t *testing.T, in string) {
-		out := formatElicitParams(json.RawMessage(in), 1000)
+		out := formatElicitParams(json.RawMessage(in), 1000, nil)
 		if len(out) > maxElicitMessageBytes {
 			t.Fatalf("output exceeds the absolute ceiling: %d bytes", len(out))
 		}
@@ -1674,7 +1899,7 @@ func TestFormatElicitParams_InvisibleCharsEscapedMarked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 
 	for _, spoof := range []string{"\uFEFF", "\u200D", "\u00AD"} {
 		if strings.ContainsRune(result, []rune(spoof)[0]) {
@@ -1727,7 +1952,7 @@ func TestFormatElicitParams_HugeObjectContentFastPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 
 	if !strings.Contains(result, "[truncated,") {
 		t.Errorf("huge object must be truncated, got:\n%s", result)
@@ -1746,7 +1971,7 @@ func TestGistStringValue_BoundedWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 
 	if len(result) > maxElicitMessageBytes {
 		t.Errorf("huge gist must be bounded, got %d bytes", len(result))
@@ -1770,7 +1995,7 @@ func TestFormatElicitParams_ByteHeavyRoutingListPartial(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !strings.Contains(result, "recipient-000") {
 		t.Errorf("first addresses must remain visible, got:\n%s", result)
@@ -1799,7 +2024,7 @@ func TestFormatElicitParams_ElidedRoutingFieldsNamed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	if !strings.Contains(result, fmt.Sprintf("+%d more parameters", 61-maxElicitFields)) {
 		t.Errorf("field-count overflow must be summarized, got:\n%s", result)
@@ -1824,7 +2049,7 @@ func TestFormatElicitParams_HostileRoutingKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	noteLines := 0
 	for _, line := range strings.Split(result, "\n") {
@@ -1885,7 +2110,7 @@ func TestFormatElicitParams_BandEdgeRoutingScalarRenders(t *testing.T) {
 	// still render: a len(raw)*2 pre-check elides exactly this band,
 	// a visibility regression the byte-identical claim forbids.
 	data, _ := json.Marshal(map[string]any{"k": strings.Repeat("x", 5000)})
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 	if !strings.Contains(result, strings.Repeat("x", 100)) {
 		t.Errorf("a routing scalar that fits the section cap must render, got:\n%s", result)
 	}
@@ -1899,7 +2124,7 @@ func TestFormatElicitParams_DryRunCompositeBoundedWork(t *testing.T) {
 	nested := strings.Repeat("[", 1500) + "1" + strings.Repeat("]", 1500)
 	data, _ := json.Marshal(map[string]any{"dry_run": json.RawMessage(nested)})
 
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 	if !strings.Contains(result, "+1 more parameters") {
 		t.Errorf("the unrenderable composite must be elided with a note, got:\n%s", result)
 	}
@@ -1907,7 +2132,7 @@ func TestFormatElicitParams_DryRunCompositeBoundedWork(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	formatElicitParams(data, 1000)
+	formatElicitParams(data, 1000, nil)
 	runtime.ReadMemStats(&after)
 	if grew := after.TotalAlloc - before.TotalAlloc; grew > 1<<20 {
 		t.Errorf("the pre-check must bound the transient: %d bytes allocated for one elided value", grew)
@@ -1923,7 +2148,7 @@ func TestFormatElicitParams_ByteHeavyScalarArrayPartialRenderSurvives(t *testing
 		arr[i] = strings.Repeat("a", 40)
 	}
 	data, _ := json.Marshal(map[string]any{"cc": arr})
-	result := formatElicitParams(data, 1000)
+	result := formatElicitParams(data, 1000, nil)
 	if !strings.Contains(result, `"aaaa`) {
 		t.Errorf("first-N items must remain visible, got:\n%s", result)
 	}
@@ -1964,7 +2189,7 @@ func TestFormatElicitParams_ElisionNoteTailNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	result := formatElicitParams(data, 500)
+	result := formatElicitParams(data, 500, nil)
 
 	var note string
 	for _, line := range strings.Split(result, "\n") {

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -30,6 +31,11 @@ const (
 
 	confirmStateVersion = 1
 )
+
+// nullParams is the literal scrubbed output of a call with no
+// arguments; a package-level value so the attachment gate compares
+// without copying the payload.
+var nullParams = []byte("null")
 
 var (
 	errConfirmResponseMissing = errors.New("no confirmation response")
@@ -169,17 +175,69 @@ func modernClientSupportsFormElicitation(ctx context.Context) bool {
 	return elicit.Form != nil || elicit.URL == nil
 }
 
-func buildWriteElicitParams(toolName string, scrubbedParams []byte) mcp.ElicitationParams {
-	return mcp.ElicitationParams{
+func buildWriteElicitParams(toolName string, scrubbedParams json.RawMessage, declaredKeys []string) mcp.ElicitationParams {
+	declared := make(map[string]bool, len(declaredKeys))
+	for _, k := range declaredKeys {
+		declared[k] = true
+	}
+	elicitToolName := formatElicitToolName(toolName)
+	elicitParams := mcp.ElicitationParams{
 		Mode: mcp.ElicitationModeForm,
 		Message: fmt.Sprintf(
 			"Confirm: execute %s?\n\nParameters:\n%s",
-			formatElicitToolName(toolName), formatElicitParams(scrubbedParams, maxElicitParamLen)),
+			elicitToolName, formatElicitParams(scrubbedParams, maxElicitParamLen, declared)),
 		RequestedSchema: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{},
 		},
 	}
+	// Structured attachment for clients that render confirmations
+	// themselves: the full scrubbed parameters, so such a client can
+	// collapse and expand them instead of relying on the bounded
+	// message summary above. The message remains the fallback for
+	// flat clients. Beyond a size cap a tombstone is attached so a
+	// capable client knows to fall back to the message markers; the
+	// summary and its markers apply either way. Versioned so the
+	// shape can evolve without a key rename. tool_name is the exact
+	// dispatched name — dispatch, audit, and the confirm-state HMAC
+	// all bind it, so the attachment must not truncate or strip it.
+	confirmation := map[string]any{
+		"version":   1,
+		"tool_name": toolName,
+	}
+	switch {
+	case bytes.Equal(scrubbedParams, nullParams):
+		// No arguments: nothing to render beyond the message.
+		confirmation["omitted"] = "no_arguments"
+	case len(scrubbedParams) <= maxElicitMetaParamsBytes:
+		confirmation["arguments"] = scrubbedParams
+	default:
+		confirmation["omitted"] = "size_exceeded"
+	}
+	// The escape pass covers the WHOLE attachment — arguments and
+	// tool_name alike: after the exact-name change the
+	// unvalidated-registration path can carry raw invisibles in the
+	// name, and escaping only the parameters would leave the
+	// attachment renderable-unsafe in the field whose point is
+	// exactness. Invisible runes can only occur inside string
+	// literals of the marshaled JSON (the structure and our own keys
+	// are ASCII), so replacing them with their escape text preserves
+	// the parsed value exactly — faithfulness here is in the decoded
+	// value, which is also how the scrubber's [REDACTED] already
+	// qualifies it. Astral runes must escape as surrogate pairs;
+	// escapeInvisibleControls shares that helper with the message
+	// path.
+	confirmationField := any(confirmation)
+	if attachment, err := json.Marshal(confirmation); err == nil {
+		escaped, _ := escapeInvisibleControls(string(attachment))
+		confirmationField = json.RawMessage(escaped)
+	}
+	elicitParams.Meta = &mcp.Meta{
+		AdditionalFields: map[string]any{
+			"tool_call_confirmation": confirmationField,
+		},
+	}
+	return elicitParams
 }
 
 func writeElicitBlockResult(toolName, elicitAction string) *mcp.CallToolResult {
@@ -207,11 +265,12 @@ func handleWriteElicitation(
 	req mcp.CallToolRequest,
 	toolName, plugName string,
 	params []byte,
+	declaredKeys []string,
 	elicitationStrict bool,
 	auditor *audit.Logger,
 ) (context.Context, *mcp.CallToolResult, bool) {
 	if mcp.IsModernProtocol(mcpserver.RequestProtocolVersion(ctx)) {
-		return handleModernWriteElicitation(ctx, req, toolName, plugName, params, elicitationStrict, auditor)
+		return handleModernWriteElicitation(ctx, req, toolName, plugName, params, declaredKeys, elicitationStrict, auditor)
 	}
 
 	if !sessionSupportsElicitation(ctx) {
@@ -221,7 +280,7 @@ func handleWriteElicitation(
 
 	elicitResult, elicitErr := srv.RequestElicitation(ctx,
 		mcp.ElicitationRequest{
-			Params: buildWriteElicitParams(toolName, elicitScrubber.ScrubJSON(params)),
+			Params: buildWriteElicitParams(toolName, elicitScrubber.ScrubJSON(params), declaredKeys),
 		})
 	if errors.Is(elicitErr, mcpserver.ErrElicitationNotSupported) {
 		result, proceed := elicitationUnsupported(ctx, toolName, plugName, elicitationStrict, auditor)
@@ -246,6 +305,7 @@ func handleModernWriteElicitation(
 	req mcp.CallToolRequest,
 	toolName, plugName string,
 	params []byte,
+	declaredKeys []string,
 	elicitationStrict bool,
 	auditor *audit.Logger,
 ) (context.Context, *mcp.CallToolResult, bool) {
@@ -282,7 +342,7 @@ func handleModernWriteElicitation(
 	state := confirmStates.issue(audit.CorrelationID(ctx), plugName, toolName, params)
 	auditor.Elicitation(ctx, plugName, toolName, "requested")
 	return ctx, mcpserver.NewInputRequestBuilder(state).
-		Elicit(writeElicitID, buildWriteElicitParams(toolName, elicitScrubber.ScrubJSON(params))).
+		Elicit(writeElicitID, buildWriteElicitParams(toolName, elicitScrubber.ScrubJSON(params), declaredKeys)).
 		ToolResult(), false
 }
 
