@@ -153,6 +153,16 @@ func sessionSupportsElicitation(ctx context.Context) bool {
 	if session == nil {
 		return false
 	}
+	// Real mcp-go transports (stdio, streamable HTTP, in-process)
+	// implement SessionWithElicitation unconditionally, so the type
+	// assertion alone cannot tell a client that advertised the
+	// capability from one that did not. Prefer the capability store
+	// populated during initialize; fall back to the transport
+	// interface for sessions that do not implement it (including
+	// test doubles).
+	if withInfo, ok := session.(mcpserver.SessionWithClientInfo); ok {
+		return withInfo.GetClientCapabilities().Elicitation != nil
+	}
 	_, ok := session.(mcpserver.SessionWithElicitation)
 	return ok
 }
@@ -174,7 +184,7 @@ func buildWriteElicitParams(toolName string, scrubbedParams []byte) mcp.Elicitat
 		Mode: mcp.ElicitationModeForm,
 		Message: fmt.Sprintf(
 			"Confirm: execute %s?\n\nParameters:\n%s",
-			toolName, formatElicitParams(scrubbedParams, maxElicitParamLen)),
+			formatElicitToolName(toolName), formatElicitParams(scrubbedParams, maxElicitParamLen, nil)),
 		RequestedSchema: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{},
