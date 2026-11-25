@@ -400,6 +400,10 @@ func Load(configPath, workdir string) (*Config, error) {
 		return nil, err
 	}
 
+	if err := ValidateVaultPasswordKeyring(cfg.Secrets.VaultPasswordKeyring, cfg.Secrets.VaultPasswordKeyringTimeout); err != nil {
+		return nil, err
+	}
+
 	if cfg.HTTP.Timeout > 0 && cfg.Plugins.ToolCallTimeout > 0 &&
 		cfg.HTTP.Timeout >= cfg.Plugins.ToolCallTimeout {
 		log.Printf("WARNING: http.timeout (%s) >= plugins.tool_call_timeout (%s); "+

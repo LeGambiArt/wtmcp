@@ -28,6 +28,7 @@ type SecretsConfig struct {
 	VaultPasswordCommand        []string          `yaml:"vault_password_command"`
 	VaultPasswordCommandTimeout time.Duration     `yaml:"vault_password_command_timeout"`
 	VaultPasswordKeyring        string            `yaml:"vault_password_keyring"`
+	VaultPasswordKeyringTimeout time.Duration     `yaml:"vault_password_keyring_timeout"`
 	VaultIDs                    map[string]string `yaml:"vault_ids"`
 }
 
@@ -35,6 +36,13 @@ type SecretsConfig struct {
 // exec. Hardware-token brokers (YubiKey touch) can be slow, but the
 // resolution sits on the startup path, so the wait is not unbounded.
 const defaultVaultCommandTimeout = 60 * time.Second
+
+// defaultVaultKeyringTimeout bounds a single keyring read. A locked
+// Secret Service collection shows an unlock prompt that nobody may
+// answer (SSH sessions, post-screen-lock), and go-keyring's prompt
+// handling blocks indefinitely — the read must not hang a cold
+// start (which holds the reload mutex) forever.
+const defaultVaultKeyringTimeout = 60 * time.Second
 
 // vaultCommandTransientRetry bounds how long a command failure is
 // cached before a retry is permitted. A missed hardware-token touch
@@ -58,6 +66,24 @@ const vaultCommandTransientMax = 3
 // holding the pipes are the slow case), so the window is generous;
 // it exists so a wedged broker can never hang shutdown.
 const vaultCommandCloseJoinTimeout = 10 * time.Second
+
+// vaultKeyringDefinitiveRetry bounds how long an at-cap keyring
+// failure is cached before the lock state is re-probed. Unlike a
+// broken broker, a locked Secret Service collection is external
+// state that changes without any wtmcp action — the operator
+// unlocks the desktop and expects the next reload to work.
+// Caching the failure for the process lifetime would lock every
+// encrypted group out until restart after a transient
+// screen-lock. The window keeps the storm bound: at most one
+// keyring read per window while the collection stays locked.
+const vaultKeyringDefinitiveRetry = 5 * time.Minute
+
+// keyringCacheKey is the strike/negative cache key for the
+// keyring source. Unlike the command source, the keyring read is
+// vault-ID-blind (one Secret Service entry serves every ID), so
+// the retry budget is shared: G encrypted groups with a locked
+// collection cost one budget, not G.
+const keyringCacheKey = "keyring:"
 
 // vaultNow is the clock for transient-expiry decisions; a var so
 // tests advance time without sleeping. Not synchronized — the
@@ -130,7 +156,9 @@ type vaultResolver struct {
 	cmdCache map[string]*vaultCommandResult
 	inflight map[string]*inflightVaultCommand
 	// transientStrikes counts consecutive transient failures per
-	// vault ID for the vaultCommandTransientMax cap.
+	// cache key: vault ID for the command source (one command can
+	// return different passwords per ID), the shared
+	// keyringCacheKey for the keyring source (ID-blind read).
 	transientStrikes map[string]int
 
 	closed bool
@@ -314,11 +342,12 @@ func (r *vaultResolver) resolve(vaultID string) ([]byte, error) {
 
 	if r.cfg.Secrets.VaultPasswordKeyring != "" {
 		key := r.cfg.Secrets.VaultPasswordKeyring
-		// Outside the mutex: the keyring read is re-read per call
-		// (no cache) and a hung Secret Service daemon must not
-		// block concurrent resolutions.
+		// Outside the mutex: a hung Secret Service daemon must not
+		// block concurrent resolutions, and the read is bounded by
+		// vault_password_keyring_timeout with the command source's
+		// failure-strike policy.
 		r.mu.Unlock()
-		password, err := readVaultPasswordKeyring(key)
+		password, err := r.resolveKeyring(key)
 		if err == nil {
 			// Label under the mutex: this branch has no single-flight,
 			// so a concurrent resolver's locked write lands inside the
@@ -413,6 +442,76 @@ func (r *vaultResolver) recordCommandResultLocked(vaultID string, res *vaultComm
 		delete(r.transientStrikes, vaultID)
 	}
 	r.cmdCache[vaultID] = res
+}
+
+// resolveKeyring resolves the vault password via the keyring source,
+// reading outside the resolver mutex. Successes are never cached —
+// re-reading picks up rotation. Failures follow the command source's
+// policy: transient for vaultCommandTransientRetry, definitive after
+// vaultCommandTransientMax consecutive strikes, so a locked keyring
+// under an LLM-driven plugin_reload loop cannot serialize unbounded
+// timeout waits behind the reload mutex.
+func (r *vaultResolver) resolveKeyring(key string) ([]byte, error) {
+	// The read is ID-blind: one Secret Service entry serves every
+	// vault ID, so the strike and negative caches are shared across
+	// IDs (keyringCacheKey). A per-ID key would multiply the
+	// serialized timeout waits by the number of encrypted groups.
+	cacheKey := keyringCacheKey
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, errVaultResolverClosed
+	}
+	if res, ok := r.cachedCommandResultLocked(cacheKey); ok {
+		// Only failures are ever stored; a hit is a negative cache
+		// entry (transient or definitive).
+		password, err := res.copy()
+		r.mu.Unlock()
+		return password, err
+	}
+	r.mu.Unlock()
+
+	timeout := r.cfg.Secrets.VaultPasswordKeyringTimeout
+	if timeout <= 0 {
+		timeout = defaultVaultKeyringTimeout
+	}
+	password, err := readVaultPasswordKeyring(key, timeout)
+
+	r.mu.Lock()
+	switch {
+	case r.closed:
+		// Close ran while the read was in flight; zero the result
+		// instead of recording it after Close.
+		if password != nil {
+			for i := range password {
+				password[i] = 0
+			}
+			password = nil
+		}
+		err = errVaultResolverClosed
+	case err != nil:
+		r.transientStrikes[cacheKey]++
+		res := &vaultCommandResult{err: err}
+		if r.transientStrikes[cacheKey] < vaultCommandTransientMax {
+			res.transient = true
+			res.expires = vaultNow().Add(vaultCommandTransientRetry)
+		} else {
+			// At or above the cap the failure outlives the transient
+			// window, but not the process: the keyring's failure mode
+			// (a locked collection) is external state that can change
+			// without a restart, so the entry expires and the lock
+			// state is re-probed after vaultKeyringDefinitiveRetry.
+			res.transient = true
+			res.expires = vaultNow().Add(vaultKeyringDefinitiveRetry)
+		}
+		r.cmdCache[cacheKey] = res
+	default:
+		delete(r.transientStrikes, cacheKey)
+		delete(r.cmdCache, cacheKey)
+	}
+	r.mu.Unlock()
+	return password, err
 }
 
 func (r *vaultResolver) resolveCommand(vaultID string) ([]byte, error) {
@@ -620,6 +719,19 @@ func ValidateVaultPasswordCommand(argv []string, timeout time.Duration) error {
 	}
 	if timeout < 0 {
 		return fmt.Errorf("secrets.vault_password_command_timeout must be positive, got %s", timeout)
+	}
+	return nil
+}
+
+// ValidateVaultPasswordKeyring validates the keyring source config.
+// An empty key means the source is unset. A zero timeout means the
+// default; a negative one is a config error.
+func ValidateVaultPasswordKeyring(key string, timeout time.Duration) error {
+	if key == "" {
+		return nil
+	}
+	if timeout < 0 {
+		return fmt.Errorf("secrets.vault_password_keyring_timeout must be positive, got %s", timeout)
 	}
 	return nil
 }

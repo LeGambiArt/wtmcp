@@ -578,12 +578,25 @@ secret-tool store --label='wtmcp vault password' \
 ```yaml
 secrets:
   vault_password_keyring: default
+  vault_password_keyring_timeout: "60s"   # optional, default 60s
 ```
 
 On macOS, create a Keychain password item with service
 `wtmcp.__vault__` and account `default`. The entry is re-read on each use, so
 rotation works without a restart. A missing entry is a hard error —
 the source never falls back to the cleartext file.
+
+The read is bounded by the timeout: a locked Secret Service
+collection blocks the underlying D-Bus prompt indefinitely (SSH
+sessions, post-screen-lock), and under lazy start the resolution
+sits on the cold-start path. On timeout the failure follows the
+command source's retry policy — retried after 60 seconds, at most
+3 consecutive times — with one difference: the budget is shared
+across vault IDs (the keyring entry is ID-blind), and past the cap
+the lock state is re-probed every 5 minutes instead of caching the
+failure until restart. A locked collection is external state that
+unlocking the desktop changes, so a transient screen-lock recovers
+on the next re-probe or successful read.
 
 ### Multi-Password Support (Vault IDs)
 
