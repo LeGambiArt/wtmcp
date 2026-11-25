@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -223,10 +224,23 @@ func run(forceStdio bool) error {
 	// the broker.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// The watcher covers ONLY the env section: the manager does not
+	// exist yet, so its cancels fire without BeginShutdown — past
+	// this section that would race the flag-first observers (a
+	// parked decrypt unwinding as "context canceled" while
+	// shuttingDown is still false). Retire it once the section
+	// completes; every later signal belongs to the observer before
+	// LoadAll, which flips the flag BEFORE cancelling.
+	envDone := make(chan struct{})
+	retireWatcher := sync.OnceFunc(func() { close(envDone) })
+	defer retireWatcher()
 	go func() {
-		<-ctx.Done()
-		vaultCloser.Cancel()
-		decryptorCancel()
+		select {
+		case <-ctx.Done():
+			vaultCloser.Cancel()
+			decryptorCancel()
+		case <-envDone:
+		}
 	}()
 	// With lazy start, no bulk env.d decryption: groups load
 	// per-plugin on first use (Manager.StartCold), so startup never
@@ -255,7 +269,7 @@ func run(forceStdio bool) error {
 			log.Printf("WARNING: env group %s disabled: %s", group, msg)
 		}
 	}
-
+	retireWatcher()
 	// A signal during the eager unlock must not continue building
 	// the server: return the cancellation so the deferred Close()
 	// calls reap the broker instead of leaving it parked on the

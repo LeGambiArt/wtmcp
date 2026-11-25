@@ -127,6 +127,18 @@ func TestVaultCommandHelperProcess(_ *testing.T) {
 		helperCount()
 		fmt.Fprintln(os.Stderr, "broker exploded")
 		os.Exit(3)
+	case "count-fail-id":
+		// Like count-fail, but only for the vault ID named in
+		// VAULT_TEST_FAIL_ID — one broker serving both a healthy
+		// and a striking-out ID, so a single resolver can carry a
+		// cached success and a latched negative at the same time.
+		if os.Getenv("WTMCP_VAULT_ID") == os.Getenv("VAULT_TEST_FAIL_ID") {
+			helperCount()
+			fmt.Fprintln(os.Stderr, "broker exploded")
+			os.Exit(3)
+		}
+		helperCount()
+		_, _ = fmt.Fprintf(os.Stdout, "%s\n", payload)
 	case "count-flaky":
 		// Append to the countfile; if VAULT_TEST_FLAKY_FILE exists,
 		// sleep VAULT_TEST_SLEEP_SECS (driving the caller's timeout),
@@ -1614,4 +1626,150 @@ func TestVaultCommand_CancelUnblocksInFlightExec(t *testing.T) {
 	if _, err := resolve(""); err == nil {
 		t.Fatal("expected errVaultResolverClosed after Close")
 	}
+}
+
+func TestVaultCommand_ResetVaultID(t *testing.T) {
+	// The retry cap latches a definitive negative: without a reset, a
+	// deliberate recovery (plugin_reload of a vault-disabled plugin)
+	// answers from the cache until restart — the opposite of what
+	// the masked recovery text promises. ResetVaultID must clear the
+	// strikes and the negative entry so the next resolve re-execs.
+	dir := t.TempDir()
+	countfile := filepath.Join(dir, "count")
+	t.Setenv("VAULT_TEST_COUNTFILE", countfile)
+	t.Setenv("VAULT_TEST_PAYLOAD", "pw")
+
+	cfg := vaultCommandConfig(t, vaultHelperCommand(t, "count-fail"))
+	resolve, closer := ResolveVaultPassword(cfg)
+	defer closer.Close() //nolint:errcheck
+
+	now := time.Now()
+	set := SetVaultClockForTest(func() time.Time { return now })
+	defer set()
+
+	// Burn the full retry budget: transient failures up to the cap,
+	// then the definitive negative.
+	for i := 0; i < vaultCommandTransientMax; i++ {
+		if _, err := resolve(""); err == nil {
+			t.Fatalf("resolve %d: expected failure", i)
+		}
+		now = now.Add(vaultCommandTransientRetry)
+	}
+	if n := len(readCountFile(t, countfile)); n != vaultCommandTransientMax {
+		t.Fatalf("execs before latch = %d, want %d", n, vaultCommandTransientMax)
+	}
+
+	// The negative is latched: the clock advances, the broker never
+	// runs again.
+	for i := 0; i < 2; i++ {
+		now = now.Add(vaultCommandTransientRetry)
+		if _, err := resolve(""); err == nil {
+			t.Fatal("latched negative must fail")
+		}
+	}
+	if got := len(readCountFile(t, countfile)); got != vaultCommandTransientMax {
+		t.Fatalf("latched negative re-exec'd: %d", got)
+	}
+
+	// The operator's recovery: reset, then the next resolve re-execs
+	// (and fails again — the broker is still broken — but it RAN).
+	closer.ResetVaultID("")
+	if _, err := resolve(""); err == nil {
+		t.Fatal("broker still failing: resolve must fail")
+	}
+	if got := len(readCountFile(t, countfile)); got != vaultCommandTransientMax+1 {
+		t.Fatalf("resolve after ResetVaultID exec'd %d times, want %d (re-exec after reset)",
+			got, vaultCommandTransientMax+1)
+	}
+
+	// Idempotent and nil-safe.
+	closer.ResetVaultID("")
+	var nilCloser *VaultPasswordCloser
+	nilCloser.ResetVaultID("")
+}
+
+// TestVaultCommand_ResetNegativeCache pins the sweep semantics on
+// ONE resolver: a broker that fails a specific vault ID while
+// serving another carries a cached success and a latched negative
+// at the same time. The sweep must clear the negative (next resolve
+// re-execs), restore the strike budget (fresh strikes burn execs
+// again), and retain the success (no re-exec for the healthy ID).
+func TestVaultCommand_ResetNegativeCache(t *testing.T) {
+	dir := t.TempDir()
+	countfile := filepath.Join(dir, "count")
+	t.Setenv("VAULT_TEST_COUNTFILE", countfile)
+	t.Setenv("VAULT_TEST_FAIL_ID", "prod")
+	t.Setenv("VAULT_TEST_PAYLOAD", "pw")
+
+	cfg := vaultCommandConfig(t, vaultHelperCommand(t, "count-fail-id"))
+	resolve, closer := ResolveVaultPassword(cfg)
+	defer closer.Close() //nolint:errcheck
+
+	now := time.Now()
+	set := SetVaultClockForTest(func() time.Time { return now })
+	defer set()
+
+	// Seed a cached success on the healthy ID.
+	if _, err := resolve("ok-id"); err != nil {
+		t.Fatalf("seed success: %v", err)
+	}
+	// Strike out the broker-served ID the config knows nothing about.
+	for i := 0; i < vaultCommandTransientMax; i++ {
+		if _, err := resolve("prod"); err == nil {
+			t.Fatalf("resolve %d: expected failure", i)
+		}
+		now = now.Add(vaultCommandTransientRetry)
+	}
+	// The latched negative survives the window.
+	now = now.Add(vaultCommandTransientRetry)
+	if _, err := resolve("prod"); err == nil {
+		t.Fatal("latched negative must fail")
+	}
+	seedExecs := len(readCountFile(t, countfile))
+
+	// The operator's recovery: the sweep clears the negative AND the
+	// strikes, and the healthy entry survives.
+	closer.ResetNegativeCache()
+	if _, err := resolve("prod"); err == nil {
+		t.Fatal("broker still failing for prod: resolve must fail")
+	}
+	if n := len(readCountFile(t, countfile)); n != seedExecs+1 {
+		t.Fatalf("prod re-exec after sweep: %d execs total, want %d", n, seedExecs+1)
+	}
+	// The post-sweep failure recorded a fresh TRANSIENT negative:
+	// advance past its window so the strike-budget loop below counts
+	// real execs, not cache answers.
+	now = now.Add(vaultCommandTransientRetry)
+	// Success retention: the healthy ID still resolves from cache —
+	// no new exec for it.
+	if _, err := resolve("ok-id"); err != nil {
+		t.Fatalf("cached success must resolve: %v", err)
+	}
+	if n := len(readCountFile(t, countfile)); n != seedExecs+1 {
+		t.Fatalf("success was evicted by the sweep: %d execs", n)
+	}
+	// Strike-budget restore: the sweep also cleared the strikes, so
+	// prod burns a FRESH transient budget before latching again.
+	// The post-sweep re-exec was the fresh budget's FIRST strike;
+	// the loop burns the rest, and the cap latches mid-loop (the
+	// remaining iterations answer from the definitive entry).
+	for i := 0; i < vaultCommandTransientMax; i++ {
+		if _, err := resolve("prod"); err == nil {
+			t.Fatalf("fresh strike %d: expected failure", i)
+		}
+		now = now.Add(vaultCommandTransientRetry)
+	}
+	// seedExecs + the fresh budget (vaultCommandTransientMax execs,
+	// starting with the post-sweep resolve). Without the strike
+	// restore the post-sweep resolve answers from the latched
+	// definitive and NO fresh execs happen.
+	want := seedExecs + vaultCommandTransientMax
+	if n := len(readCountFile(t, countfile)); n != want {
+		t.Fatalf("execs after fresh budget = %d, want %d (strikes were not restored)", n, want)
+	}
+
+	// Idempotent and nil-safe.
+	closer.ResetNegativeCache()
+	var nilCloser *VaultPasswordCloser
+	nilCloser.ResetNegativeCache()
 }
