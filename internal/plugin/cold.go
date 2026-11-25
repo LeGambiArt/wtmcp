@@ -23,6 +23,16 @@ var ErrShuttingDown = fmt.Errorf("plugin manager is shutting down")
 // failure.
 var ErrColdStartAbandoned = fmt.Errorf("cold start abandoned by caller")
 
+// The reason format recorded when a plugin is disabled because a
+// dependency is disabled: the dependency's name in %q form sits
+// between the two constants, followed by the dependency's own
+// disable reason. Exported so the server can attribute the failure
+// to the dependency and point recovery at it.
+const (
+	DisabledByDependencyPrefix = "requires plugin "
+	DisabledByDependencyMiddle = " which is disabled: "
+)
+
 // ErrPluginCold is returned by Reload when the plugin is cold under
 // lazy start: there is no process to restart and no env to re-read,
 // and the reload is a deliberate no-op — reload must not
@@ -313,7 +323,7 @@ func (m *Manager) startColdLocked(name string) error {
 			// the dependency was disabled mid-session, so the dependent
 			// must be disabled too — otherwise every tool call retries
 			// it forever with no actionable reason.
-			m.disablePlugin(name, fmt.Sprintf("requires plugin %q which is disabled: %s", dep, reason))
+			m.disablePlugin(name, DisabledByDependencyPrefix+fmt.Sprintf("%q", dep)+DisabledByDependencyMiddle+reason)
 			return fmt.Errorf("[dependency %s] %s", dep, reason)
 		}
 		if !depStarted {
@@ -332,7 +342,7 @@ func (m *Manager) startColdLocked(name string) error {
 				if reason == "" {
 					reason = err.Error()
 				}
-				m.disablePlugin(name, fmt.Sprintf("requires plugin %q which is disabled: %s", dep, reason))
+				m.disablePlugin(name, DisabledByDependencyPrefix+fmt.Sprintf("%q", dep)+DisabledByDependencyMiddle+reason)
 				return fmt.Errorf("dependency %s: %w", dep, err)
 			}
 		}

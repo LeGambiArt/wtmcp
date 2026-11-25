@@ -167,14 +167,35 @@ func (w *ControlWatcher) processCommand(filename string) {
 					// Cold plugins are a deliberate no-op under lazy
 					// start, not reload failures: counting them as
 					// errors would degrade every `reload all` to
-					// partial while any plugin is still cold.
-					if errors.Is(err, plugin.ErrPluginCold) || errors.Is(err, plugin.ErrPluginStarting) {
+					// partial while any plugin is still cold. A
+					// start in flight is reported as its own state,
+					// the same way the plugin_reload tool reply
+					// distinguishes it.
+					if errors.Is(err, plugin.ErrPluginCold) {
 						skipped = append(skipped, name)
 						w.auditor.ControlAction(ctx, "reload", name, "skipped", "cold")
 						continue
 					}
+					if errors.Is(err, plugin.ErrPluginStarting) {
+						skipped = append(skipped, name)
+						w.auditor.ControlAction(ctx, "reload", name, "skipped", "starting")
+						continue
+					}
+					// Control result files are read by operator
+					// tooling, not only the server log: vault source
+					// failures get the same masked text as the
+					// plugin_reload tool reply, so the broker argv,
+					// stderr tails, and host paths stay out of the
+					// result file. The audit entry keeps the
+					// verbatim reason — it IS the server log.
+					msg := w.mgr.SanitizeError(err.Error())
+					if vaultSourceFailure(msg) {
+						msg = vaultFailureText(name, msg)
+					} else {
+						msg = w.auditor.ScrubErrorText(msg)
+					}
 					result["status"] = "partial"
-					result["error"] = fmt.Sprintf("failed to reload %s: %v", name, err)
+					result["error"] = fmt.Sprintf("failed to reload %s: %s", name, msg)
 					w.auditor.ControlAction(ctx, "reload", name, "error", err.Error())
 				} else {
 					reloaded = append(reloaded, name)
@@ -192,15 +213,30 @@ func (w *ControlWatcher) processCommand(filename string) {
 				break
 			}
 			if err := ReloadPlugin(ctx, w.srv, w.mgr, w.cfg, pluginName, w.index, w.collector, w.auditor, w.rateLimiter, w.framer, w.toolOwners); err != nil {
-				if errors.Is(err, plugin.ErrPluginCold) || errors.Is(err, plugin.ErrPluginStarting) {
+				if errors.Is(err, plugin.ErrPluginCold) {
 					result["status"] = "success"
 					result["plugin"] = pluginName
 					result["note"] = "plugin is cold (lazy start); nothing to reload"
 					w.auditor.ControlAction(ctx, "reload", pluginName, "skipped", "cold")
 					break
 				}
+				if errors.Is(err, plugin.ErrPluginStarting) {
+					result["status"] = "success"
+					result["plugin"] = pluginName
+					result["note"] = "plugin is still starting, try again shortly"
+					w.auditor.ControlAction(ctx, "reload", pluginName, "skipped", "starting")
+					break
+				}
+				// Same masking as the reload-all branch: the result
+				// file never carries the raw vault failure chain.
+				msg := w.mgr.SanitizeError(err.Error())
+				if vaultSourceFailure(msg) {
+					msg = vaultFailureText(pluginName, msg)
+				} else {
+					msg = w.auditor.ScrubErrorText(msg)
+				}
 				result["status"] = "error"
-				result["error"] = err.Error()
+				result["error"] = msg
 				w.auditor.ControlAction(ctx, "reload", pluginName, "error", err.Error())
 			} else {
 				result["status"] = "success"

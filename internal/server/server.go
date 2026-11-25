@@ -11,6 +11,7 @@ import (
 	"log"
 	"maps"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -198,14 +199,64 @@ func sendColdStartProgress(ctx context.Context, srv *mcpserver.MCPServer, req mc
 // model to run the broker itself. What the model needs is the
 // recovery path: the resolver owns the exec, and a plugin_reload
 // after the transient retry window retries the unlock.
-func vaultFailureText(plugName string) string {
-	return fmt.Sprintf("plugin %s is disabled: the vault password source failed "+
-		"(typically a denied unlock, a mistyped PIN, or a missing source). "+
-		"Do not run the vault password broker or try to decrypt anything "+
-		"yourself — the full failure reason is in the server log. If the "+
-		"unlock was denied or the PIN was mistyped, wait about a minute for "+
+func vaultFailureText(plugName, reason string) string {
+	target := plugName
+	lead := fmt.Sprintf("plugin %s is disabled: the vault password source failed", plugName)
+	if dep, ok := dependencyFromDisabledReason(reason); ok {
+		// A dependency chain: the dependent's own source did not
+		// fail, and reloading the dependent can never clear the
+		// dependency's failure — name the dependency and point the
+		// recovery at it.
+		target = dep
+		lead = fmt.Sprintf("plugin %s is disabled: it requires plugin %s, whose vault password source failed", plugName, dep)
+	}
+	body := lead + " (typically a denied unlock, a mistyped PIN, or a missing source). " +
+		"Do not run the vault password broker or try to decrypt anything yourself — the full failure reason is in the server log. "
+	if strings.Contains(reason, "vault password keyring") {
+		// The keyring source re-probes locked-collection state on its
+		// own: an at-cap entry expires after five minutes and the
+		// next resolve re-reads, so no restart is ever needed.
+		return body + fmt.Sprintf("If the unlock was denied or the keyring was locked, wait about five minutes for the re-probe window and then call plugin_reload(name=%q); the source recovers on its own.", target)
+	}
+	return body + fmt.Sprintf("If the unlock was denied or the PIN was mistyped, wait about a minute for "+
 		"the retry window and then call plugin_reload(name=%q) to retry the "+
-		"unlock; otherwise fix the source and reload.", plugName, plugName)
+		"unlock; otherwise fix the source and reload.", target)
+}
+
+// dependencyFromDisabledReason extracts the dependency name from a
+// composed disable reason (plugin.DisabledByDependencyPrefix +
+// %q + plugin.DisabledByDependencyMiddle + the dependency's own
+// reason), reporting whether the reason is a dependency-chain
+// reason.
+func dependencyFromDisabledReason(reason string) (string, bool) {
+	rest, ok := strings.CutPrefix(reason, plugin.DisabledByDependencyPrefix)
+	if !ok {
+		return "", false
+	}
+	quoted, _, ok := strings.Cut(rest, plugin.DisabledByDependencyMiddle)
+	if !ok {
+		return "", false
+	}
+	dep, err := strconv.Unquote(quoted)
+	if err != nil {
+		return "", false
+	}
+	return dep, true
+}
+
+// vaultSourceFailure reports whether a disable reason originates
+// from a vault password SOURCE — a broker exec or a keyring read.
+// Only those failures warrant the masked vaultFailureText: their
+// verbatim reasons can carry argv, stderr tails, and host paths,
+// and their recovery is the retry window or a restart.
+// Configuration errors ("vault password file: ... mode 0644 ...",
+// "no vault password configured — set ...") keep their sanitized,
+// actionable text instead: their fix is not "wait and retry the
+// unlock", and replacing the reason hides the exact chmod or
+// config edit the operator needs.
+func vaultSourceFailure(reason string) bool {
+	return strings.Contains(reason, "vault password command") ||
+		strings.Contains(reason, "vault password keyring")
 }
 
 // disabledPluginText renders the canonical disabled-plugin message.
@@ -213,8 +264,8 @@ func vaultFailureText(plugName string) string {
 // vaultFailureText); every other reason is already sanitized by
 // disablePlugin.
 func disabledPluginText(plugName, reason string) string {
-	if strings.Contains(reason, "vault password") {
-		return vaultFailureText(plugName)
+	if vaultSourceFailure(reason) {
+		return vaultFailureText(plugName, reason)
 	}
 	return fmt.Sprintf("plugin %s is disabled: %s", plugName, reason)
 }
@@ -236,8 +287,8 @@ func coldStartFailureText(mgr *plugin.Manager, plugName string, err error) strin
 	// chain): sanitize the chain the same way disable reasons are
 	// sanitized, and mask vault password failures the same way.
 	msg := mgr.SanitizeError(err.Error())
-	if strings.Contains(msg, "vault password") {
-		return vaultFailureText(plugName)
+	if vaultSourceFailure(msg) {
+		return vaultFailureText(plugName, msg)
 	}
 	return fmt.Sprintf("plugin %s failed to start: %s", plugName, msg)
 }
@@ -579,11 +630,11 @@ func registerDisabledPluginTools(srv *mcpserver.MCPServer, disabled map[string]p
 			// vaultFailureText): the verbatim reason teaches the model
 			// to run the broker itself, and it stays in the server log.
 			clientReason := sanitizeContent(dp.Reason)
-			if strings.Contains(dp.Reason, "vault password") {
+			if vaultSourceFailure(dp.Reason) {
 				// Vault failures carry their own reload guidance (see
 				// vaultFailureText); the generic suffix would duplicate
 				// it.
-				clientReason = strings.TrimPrefix(vaultFailureText(pluginName),
+				clientReason = strings.TrimPrefix(vaultFailureText(pluginName, dp.Reason),
 					fmt.Sprintf("plugin %s is disabled: ", pluginName))
 				tool.Description = fmt.Sprintf(
 					"%s %s\n\n---\n\n%s",
@@ -597,11 +648,20 @@ func registerDisabledPluginTools(srv *mcpserver.MCPServer, disabled map[string]p
 			}
 
 			reason := auditor.ScrubErrorText(dp.Reason)
-			if strings.Contains(dp.Reason, "vault password") {
-				reason = strings.TrimPrefix(vaultFailureText(pluginName), fmt.Sprintf("plugin %s is disabled: ", pluginName))
+			vaultFailure := vaultSourceFailure(dp.Reason)
+			if vaultFailure {
+				reason = strings.TrimPrefix(vaultFailureText(pluginName, dp.Reason), fmt.Sprintf("plugin %s is disabled: ", pluginName))
 			}
 			name := pluginName
 			srv.AddTool(tool, func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				// The vault text carries its own reload guidance
+				// (see vaultFailureText); the generic suffix would
+				// duplicate it — and contradict it in the
+				// budget-exhausted state, where the embedded text
+				// says restart and the suffix would say reload.
+				if vaultFailure {
+					return frameErrorResult("[DISABLED] " + reason), nil
+				}
 				return frameErrorResult(fmt.Sprintf(
 					"[DISABLED] %s\n\nAfter fixing, run: plugin_reload(name=\"%s\")",
 					reason, name,
@@ -631,7 +691,7 @@ func registerManagementTools(deps *serverDeps) {
 					plugins = append(plugins, map[string]any{
 						"name":             name,
 						"status":           "disabled",
-						"reason":           dp.Reason,
+						"reason":           disabledPluginText(name, dp.Reason),
 						"credential_group": manifest.CredentialGroup,
 						"tools":            len(manifest.Tools),
 					})
@@ -714,8 +774,17 @@ func registerManagementTools(deps *serverDeps) {
 					if errors.Is(err, plugin.ErrPluginStarting) {
 						return sanitizedTextResult(fmt.Sprintf("plugin %s is still starting, try again shortly", name)), nil
 					}
-					errText := auditor.ScrubErrorText(err.Error())
-					return frameErrorResult(errText), nil
+					log.Printf("[server] plugin_reload %s failed: %v", name, err)
+					// Never the raw error chain back to the model: vault
+					// failure text points the model at this tool, so an
+					// unmasked reply would hand it the broker argv, stderr,
+					// and host paths right back. Sanitize first, then mask
+					// vault failures the same way the dispatch path does.
+					msg := mgr.SanitizeError(err.Error())
+					if vaultSourceFailure(msg) {
+						return frameErrorResult(vaultFailureText(name, msg)), nil
+					}
+					return frameErrorResult(auditor.ScrubErrorText(msg)), nil
 				}
 				return sanitizedTextResult(fmt.Sprintf("plugin %s reloaded", name)), nil
 			},
