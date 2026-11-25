@@ -51,15 +51,20 @@ func (m *mockElicitSession) RequestElicitation(_ context.Context, req mcp.Elicit
 }
 
 // mockPlainSession implements ClientSession without elicitation support.
+// The channel is created eagerly: tests read mockPlainSession.notif
+// directly while notifications arrive from background goroutines
+// (cold-start completion), so a lazy NotificationChannel init would
+// be a data race.
 type mockPlainSession struct {
 	notif chan mcp.JSONRPCNotification
 }
 
+func newMockPlainSession() *mockPlainSession {
+	return &mockPlainSession{notif: make(chan mcp.JSONRPCNotification, 10)}
+}
+
 func (m *mockPlainSession) SessionID() string { return "plain-test" }
 func (m *mockPlainSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
-	if m.notif == nil {
-		m.notif = make(chan mcp.JSONRPCNotification, 10)
-	}
 	return m.notif
 }
 func (m *mockPlainSession) Initialize()       {}
@@ -70,11 +75,12 @@ type mockNilResultSession struct {
 	notif chan mcp.JSONRPCNotification
 }
 
+func newMockNilResultSession() *mockNilResultSession {
+	return &mockNilResultSession{notif: make(chan mcp.JSONRPCNotification, 10)}
+}
+
 func (m *mockNilResultSession) SessionID() string { return "nil-test" }
 func (m *mockNilResultSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
-	if m.notif == nil {
-		m.notif = make(chan mcp.JSONRPCNotification, 10)
-	}
 	return m.notif
 }
 func (m *mockNilResultSession) Initialize()       {}
@@ -204,7 +210,7 @@ func TestElicitation_WriteCancelled(t *testing.T) {
 
 func TestElicitation_WriteClientUnsupported(t *testing.T) {
 	srv := elicitTestServer(true, defaultTools)
-	session := &mockPlainSession{}
+	session := newMockPlainSession()
 	ctx := srv.WithContext(context.Background(), session)
 
 	resp := callTool(ctx, srv, "test_write")
@@ -239,7 +245,7 @@ func TestElicitation_WriteClientUnsupported_NonStrict(t *testing.T) {
 	index := NewToolIndex(mgr, false)
 	srv, _ := New("test", mgr, cfg, index, nil, nil, rl, nil, true)
 
-	session := &mockPlainSession{}
+	session := newMockPlainSession()
 	ctx := srv.WithContext(context.Background(), session)
 
 	resp := callTool(ctx, srv, "test_write")
@@ -273,7 +279,7 @@ func TestElicitation_WriteError(t *testing.T) {
 
 func TestElicitation_WriteNilResult(t *testing.T) {
 	srv := elicitTestServer(true, defaultTools)
-	session := &mockNilResultSession{}
+	session := newMockNilResultSession()
 	ctx := srv.WithContext(context.Background(), session)
 
 	resp := callTool(ctx, srv, "test_write")
@@ -744,7 +750,7 @@ func elicitStrictTestServer(tools []plugin.ToolDef) *mcpserver.MCPServer {
 
 func TestElicitation_StrictBlocksUnsupportedClient(t *testing.T) {
 	srv := elicitStrictTestServer(defaultTools)
-	session := &mockPlainSession{}
+	session := newMockPlainSession()
 	ctx := srv.WithContext(context.Background(), session)
 
 	resp := callTool(ctx, srv, "test_write")
@@ -760,7 +766,7 @@ func TestElicitation_StrictBlocksUnsupportedClient(t *testing.T) {
 
 func TestElicitation_StrictAllowsReadTools(t *testing.T) {
 	srv := elicitStrictTestServer(defaultTools)
-	session := &mockPlainSession{}
+	session := newMockPlainSession()
 	ctx := srv.WithContext(context.Background(), session)
 
 	resp := callTool(ctx, srv, "test_read")

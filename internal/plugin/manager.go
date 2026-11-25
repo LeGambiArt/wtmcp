@@ -59,6 +59,9 @@ type Manager struct {
 	envDir         string
 	envLoadOpts    config.EnvLoadOptions
 	vaultPassword  func(vaultID string) ([]byte, error)
+	// onStarted is the server's cold-start completion hook, set via
+	// OnPluginStarted before the first dispatch; see notifyPluginStarted.
+	onStarted func(name string, h *Handle)
 	// vaultEnvFiles holds the value of WTMCP_VAULT_PASSWORD_FILE (a
 	// file path), snapshotted at construction: the resolver consumes
 	// and unsets it on first read, so at sanitize time it is gone
