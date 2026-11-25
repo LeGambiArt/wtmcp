@@ -221,6 +221,7 @@ func (m *Manager) StartCold(callerCtx context.Context, name string) error {
 			// so a panic can never skip it — waiters would hang on a
 			// done channel that never closes and the plugin could
 			// never be started again.
+			var started []string
 			err := func() (err error) {
 				defer func() {
 					if r := recover(); r != nil {
@@ -228,13 +229,23 @@ func (m *Manager) StartCold(callerCtx context.Context, name string) error {
 						err = fmt.Errorf("plugin %s cold start panicked", name)
 					}
 				}()
-				return m.runColdStart(name)
+				return m.runColdStart(name, &started)
 			}()
 			m.coldMu.Lock()
 			delete(m.coldInflight, name)
 			call.err = err
 			m.coldMu.Unlock()
 			close(call.done)
+			// Fire the completion hook after the flight's done channel
+			// closes (a slow callback must not delay joined callers)
+			// and after reloadMu is released inside runColdStart — a
+			// slow or panicking callback must not wedge other cold
+			// starts and reloads. The hook fires even when the overall
+			// walk failed: `started` holds only successful starts, and a
+			// dependency that came up before the target failed would
+			// otherwise run the whole session with its resources never
+			// registered — nothing re-fires the hook for it later.
+			m.notifyPluginStarted(started)
 		}()
 	} else {
 		m.coldMu.Unlock()
@@ -250,11 +261,14 @@ func (m *Manager) StartCold(callerCtx context.Context, name string) error {
 
 // runColdStart serializes the start against Reload/Unload and the
 // control watcher (and satisfies preparePlugin's sequential
-// contract), then performs the actual start.
-func (m *Manager) runColdStart(name string) error {
+// contract), then performs the actual start. started collects the
+// names of plugins the walk brought up (dependencies first), for
+// the completion hook the caller fires after the mutex is
+// released.
+func (m *Manager) runColdStart(name string, started *[]string) error {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
-	return m.startColdLocked(name)
+	return m.startColdLocked(name, started)
 }
 
 // startColdLocked performs the cold start of one plugin; cold
@@ -265,18 +279,18 @@ func (m *Manager) runColdStart(name string) error {
 // reason (eager topological-sort parity). A decrypt error or a
 // disabled auth provider disables the plugin (fail-closed, matching
 // eager semantics).
-func (m *Manager) startColdLocked(name string) error {
+func (m *Manager) startColdLocked(name string, started *[]string) error {
 	m.handlesMu.RLock()
 	shuttingDown := m.shuttingDown
 	_, disabled := m.disabled[name]
-	started := m.handles[name] != nil
+	hasHandle := m.handles[name] != nil
 	manifest := m.manifests[name]
 	m.handlesMu.RUnlock()
 
 	if shuttingDown {
 		return ErrShuttingDown
 	}
-	if disabled || started {
+	if disabled || hasHandle {
 		return nil
 	}
 	if manifest == nil {
@@ -305,7 +319,7 @@ func (m *Manager) startColdLocked(name string) error {
 			return fmt.Errorf("[dependency %s] %s", dep, reason)
 		}
 		if !depStarted {
-			if err := m.startColdLocked(dep); err != nil {
+			if err := m.startColdLocked(dep, started); err != nil {
 				if errors.Is(err, ErrShuttingDown) {
 					// Shutdown in progress: the dependency did not
 					// fail, the manager is going away. Disable no one.
@@ -351,7 +365,54 @@ func (m *Manager) startColdLocked(name string) error {
 		m.disablePlugin(name, err.Error())
 		return err
 	}
+	*started = append(*started, name)
 	return nil
+}
+
+// OnPluginStarted registers a completion hook invoked once for
+// every plugin the cold-start machinery brings up — the target and
+// each dependency, dependency-first — after the start completes and
+// all manager locks are released. It must be set before the first
+// dispatch (the manager is constructed and LoadAll runs before the
+// server exists, and no cold start can happen before serving). The
+// hook runs in the cold-flight goroutine, outside reloadMu by
+// construction; a hook that re-enters the manager's start, reload,
+// or unload paths would self-deadlock those paths.
+func (m *Manager) OnPluginStarted(fn func(name string, h *Handle)) {
+	m.onStarted = fn
+}
+
+// notifyPluginStarted fires the completion hook for each started
+// plugin. Runs in the cold-flight goroutine after runColdStart has
+// returned (reloadMu released) and after the flight's done channel
+// closed, so a slow callback delays neither joined callers nor
+// other cold starts. Each invocation is recover-wrapped — a
+// panicking server callback is logged and skipped, never a server
+// crash. The handle is re-fetched under the lock: a concurrent
+// reload may have replaced it, and registering the current
+// handle's resources is the correct outcome. Skips plugins whose
+// handle vanished (unloaded mid-callback) and stops at shutdown.
+func (m *Manager) notifyPluginStarted(names []string) {
+	for _, name := range names {
+		m.handlesMu.RLock()
+		shuttingDown := m.shuttingDown
+		handle := m.handles[name]
+		m.handlesMu.RUnlock()
+		if shuttingDown {
+			return
+		}
+		if handle == nil || m.onStarted == nil {
+			continue
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("plugin %s started-callback panicked: %v\n%s", name, r, debug.Stack())
+				}
+			}()
+			m.onStarted(name, handle)
+		}()
+	}
 }
 
 // logColdSummary reports how many plugins stayed cold after

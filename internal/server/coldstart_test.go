@@ -132,7 +132,7 @@ func TestColdStart_FailureTextSanitized(t *testing.T) {
 	// argv redaction to the disable reason.
 	f.mgr.SetVaultPasswordCommandForTest([]string{broker, "decrypt"})
 
-	text, isErr := f.call(context.Background(), t, &mockPlainSession{}, "cold_tool")
+	text, isErr := f.call(context.Background(), t, newMockPlainSession(), "cold_tool")
 	if !isErr {
 		t.Fatalf("cold tool call must fail, got: %s", text)
 	}
@@ -170,7 +170,7 @@ func TestColdStart_HappyPathDispatch(t *testing.T) {
 	resolve := func(_ string) ([]byte, error) { return []byte("pw"), nil }
 	f := coldServer(t, resolve)
 
-	session := &mockPlainSession{}
+	session := newMockPlainSession()
 	ctx := f.srv.WithContext(context.Background(), session)
 	msg := `{
 		"jsonrpc": "2.0",
@@ -339,7 +339,7 @@ func TestPluginList_ColdEntry(t *testing.T) {
 	resolve := func(_ string) ([]byte, error) { return []byte("pw"), nil }
 	f := coldServer(t, resolve)
 
-	session := &mockPlainSession{}
+	session := newMockPlainSession()
 	ctx := f.srv.WithContext(context.Background(), session)
 	msg := `{
 		"jsonrpc": "2.0",
@@ -375,7 +375,7 @@ func TestColdStart_DisabledMidStartSurfacesReason(t *testing.T) {
 
 	done := make(chan string, 1)
 	go func() {
-		text, _ := f.call(context.Background(), t, &mockPlainSession{}, "cold_tool")
+		text, _ := f.call(context.Background(), t, newMockPlainSession(), "cold_tool")
 		done <- text
 	}()
 
@@ -477,7 +477,7 @@ tools:
 		t.Fatalf("resources before cold start = %d, want 0", len(rs))
 	}
 
-	session := &mockPlainSession{}
+	session := newMockPlainSession()
 	// Register the session so the automatic list_changed broadcast
 	// (SendNotificationToAllClients) reaches it, as a real connected
 	// client would be.
@@ -542,11 +542,11 @@ func TestPluginReload_VaultFailureMasked(t *testing.T) {
 	f := coldServer(t, resolve)
 	f.mgr.SetVaultPasswordCommandForTest([]string{broker, "decrypt"})
 
-	if _, isErr := f.call(context.Background(), t, &mockPlainSession{}, "cold_tool"); !isErr {
+	if _, isErr := f.call(context.Background(), t, newMockPlainSession(), "cold_tool"); !isErr {
 		t.Fatal("cold tool call must fail and disable the plugin")
 	}
 
-	text, isErr := f.callWithArgs(context.Background(), t, &mockPlainSession{},
+	text, isErr := f.callWithArgs(context.Background(), t, newMockPlainSession(),
 		"plugin_reload", map[string]any{"name": "cold-plugin"})
 	if !isErr {
 		t.Fatalf("plugin_reload must fail, got: %s", text)
@@ -580,10 +580,10 @@ func TestPluginReload_NonVaultErrorSurfacesSanitized(t *testing.T) {
 	if err := os.Chmod(filepath.Join(f.dir, "env.d", "grp.env"), 0o644); err != nil { //nolint:gosec // intentionally insecure for test
 		t.Fatal(err)
 	}
-	if _, isErr := f.call(context.Background(), t, &mockPlainSession{}, "cold_tool"); !isErr {
+	if _, isErr := f.call(context.Background(), t, newMockPlainSession(), "cold_tool"); !isErr {
 		t.Fatal("cold tool call must fail on the loose file mode")
 	}
-	text, isErr := f.callWithArgs(context.Background(), t, &mockPlainSession{},
+	text, isErr := f.callWithArgs(context.Background(), t, newMockPlainSession(),
 		"plugin_reload", map[string]any{"name": "cold-plugin"})
 	if !isErr {
 		t.Fatalf("plugin_reload must fail on the loose mode, got: %s", text)
@@ -616,11 +616,11 @@ func TestPluginList_DisabledReasonMasked(t *testing.T) {
 	f := coldServer(t, resolve)
 	f.mgr.SetVaultPasswordCommandForTest([]string{broker, "decrypt"})
 
-	if _, isErr := f.call(context.Background(), t, &mockPlainSession{}, "cold_tool"); !isErr {
+	if _, isErr := f.call(context.Background(), t, newMockPlainSession(), "cold_tool"); !isErr {
 		t.Fatal("cold tool call must fail and disable the plugin")
 	}
 
-	text, _ := f.call(context.Background(), t, &mockPlainSession{}, "plugin_list")
+	text, _ := f.call(context.Background(), t, newMockPlainSession(), "plugin_list")
 	var plugins []map[string]any
 	if err := json.Unmarshal([]byte(text), &plugins); err != nil {
 		t.Fatalf("plugin_list reply is not JSON: %v (%s)", err, text)
@@ -639,5 +639,188 @@ func TestPluginList_DisabledReasonMasked(t *testing.T) {
 	}
 	if !strings.Contains(reason, "vault password source failed") {
 		t.Errorf("plugin_list reason must be the masked vault text, got: %s", reason)
+	}
+}
+
+// coldResourceFixture builds a lazy server with the given resource
+// provider plugin(s), modeled on TestColdStart_RegistersResources.
+func coldResourceFixture(t *testing.T, slowInit bool) (*plugin.Manager, *mcpserver.MCPServer) {
+	t.Helper()
+	dir := t.TempDir()
+	envDir := filepath.Join(dir, "env.d")
+	if err := os.MkdirAll(envDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	newPlugin := func(name, manifest string, handler string) {
+		t.Helper()
+		pluginDir := filepath.Join(dir, name)
+		if err := os.MkdirAll(pluginDir, 0o755); err != nil { //nolint:gosec // test dir
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pluginDir, "handler.sh"), []byte(handler), 0o755); err != nil { //nolint:gosec // test handler must be executable
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pluginDir, "plugin.yaml"), []byte(manifest), 0o644); err != nil { //nolint:gosec // test config
+			t.Fatal(err)
+		}
+	}
+
+	sleep := ""
+	if slowInit {
+		sleep = "sleep 1; "
+	}
+	resHandler := `#!/bin/bash
+while IFS= read -r line; do
+  type=$(echo "$line" | jq -r '.type')
+  id=$(echo "$line" | jq -r '.id')
+  case "$type" in
+    init) ` + sleep + `echo "{\"id\":\"$id\",\"type\":\"init_ok\"}" ;;
+    tool_call) echo "{\"id\":\"$id\",\"type\":\"tool_result\",\"result\":{\"tool\":\"res_tool\"}}" ;;
+    list_resources)
+      echo "{\"id\":\"$id\",\"type\":\"list_resources_ok\",\"resources\":[{\"uri\":\"wtmcp://res-plugin/doc\",\"name\":\"doc\",\"description\":\"a doc\",\"mime_type\":\"text/plain\"}]}" ;;
+    shutdown) echo "{\"id\":\"$id\",\"type\":\"shutdown_ok\"}"; exit 0 ;;
+  esac
+done
+`
+	newPlugin("res-plugin", `name: res-plugin
+version: "1.0.0"
+description: "Cold resource provider"
+execution: persistent
+handler: ./handler.sh
+provides:
+  resources: true
+tools:
+  - name: res_tool
+    description: "a tool"
+    access: read
+`, resHandler)
+
+	depHandler := `#!/bin/bash
+while IFS= read -r line; do
+  type=$(echo "$line" | jq -r '.type')
+  id=$(echo "$line" | jq -r '.id')
+  case "$type" in
+    init) echo "{\"id\":\"$id\",\"type\":\"init_ok\"}" ;;
+    tool_call) echo "{\"id\":\"$id\",\"type\":\"tool_result\",\"result\":{\"tool\":\"dep_tool\"}}" ;;
+    shutdown) echo "{\"id\":\"$id\",\"type\":\"shutdown_ok\"}"; exit 0 ;;
+  esac
+done
+`
+	newPlugin("dep-plugin", `name: dep-plugin
+version: "1.0.0"
+description: "Dependent plugin"
+execution: persistent
+handler: ./handler.sh
+depends_on: [res-plugin]
+tools:
+  - name: dep_tool
+    description: "a tool"
+    access: read
+`, depHandler)
+
+	cfg := config.DefaultConfig()
+	cfg.Plugins.LazyStart = true
+	mgr := plugin.NewManager(auth.NewRegistry(), proxy.New(nil, cfg.Plugins.MaxMessageSize, cfg.HTTP.Timeout),
+		cache.NewMemoryStore(), cfg, nil, nil, "", dir, envDir,
+		config.EnvLoadOptions{VaultPassword: func(_ string) ([]byte, error) {
+			return []byte("pw"), nil
+		}}, "")
+
+	if err := mgr.Discover([]string{dir}, ""); err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if err := mgr.LoadAll(context.Background()); err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	mgr.StartPending(context.Background())
+
+	rl, _ := ratelimit.New("1000/m", nil, "10000/m")
+	index := NewToolIndex(mgr, false)
+	srv, _ := New("test", mgr, cfg, index, nil, nil, rl, nil, true)
+	return mgr, srv
+}
+
+func waitForResource(t *testing.T, srv *mcpserver.MCPServer, uri string) bool {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := srv.ListResources()[uri]; ok {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+// TestColdStart_AbandonedCallerRegistersResources pins that a cold
+// start whose caller times out mid-unlock still registers the
+// plugin's resources when the detached start completes: the
+// completion hook owns the side effect, not the caller's branch.
+func TestColdStart_AbandonedCallerRegistersResources(t *testing.T) {
+	mgr, srv := coldResourceFixture(t, true) // slow init: the start outlives the caller
+
+	session := newMockPlainSession()
+	if err := srv.RegisterSession(context.Background(), session); err != nil {
+		t.Fatalf("register session: %v", err)
+	}
+	defer srv.UnregisterSession(context.Background(), session.SessionID()) //nolint:errcheck // test cleanup
+
+	// The caller gives up mid-start.
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	sctx := srv.WithContext(ctx, session)
+	resp := callTool(sctx, srv, "res_tool")
+	if text, isErr := extractToolText(resp); !isErr {
+		t.Fatalf("abandoned call must surface an error, got: %s", text)
+	}
+
+	// The detached start completes; its resources must appear (poll:
+	// registration happens in the flight goroutine after the handle
+	// is inserted).
+	if !waitForResource(t, srv, "wtmcp://res-plugin/doc") {
+		t.Fatalf("resources of a plugin started via an abandoned cold start never registered, got: %v", srv.ListResources())
+	}
+	if mgr.IsCold("res-plugin") {
+		t.Fatal("plugin must be started after the detached completion")
+	}
+
+	// And the client-visible signal: the list_changed broadcast.
+	var sawListChanged bool
+	deadline := time.Now().Add(5 * time.Second)
+	for !sawListChanged && time.Now().Before(deadline) {
+		select {
+		case n := <-session.notif:
+			if n.Method == "notifications/resources/list_changed" {
+				sawListChanged = true
+			}
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if !sawListChanged {
+		t.Error("missing resources/list_changed notification after the abandoned start completed")
+	}
+}
+
+// TestColdStart_DependencyRegistersResources pins that a resource
+// provider started only as a depends_on dependency gets its
+// resources registered: the hook fires for every plugin the walk
+// brings up, not just the tool's own plugin.
+func TestColdStart_DependencyRegistersResources(t *testing.T) {
+	_, srv := coldResourceFixture(t, false)
+
+	if _, ok := srv.ListResources()["wtmcp://res-plugin/doc"]; ok {
+		t.Fatal("resources must not exist before the first tool call")
+	}
+
+	session := newMockPlainSession()
+	ctx := srv.WithContext(context.Background(), session)
+	resp := callTool(ctx, srv, "dep_tool") // starts res-plugin as a dependency
+	if text, isErr := extractToolText(resp); isErr {
+		t.Fatalf("dependent's tool call must succeed, got: %s", text)
+	}
+
+	if !waitForResource(t, srv, "wtmcp://res-plugin/doc") {
+		t.Fatalf("dependency-started resource provider never registered, got: %v", srv.ListResources())
 	}
 }

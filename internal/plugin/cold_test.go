@@ -1192,3 +1192,110 @@ func TestLazyStart_SanitizeReasonIgnoresPerIDPasswordEnvVars(t *testing.T) {
 		t.Errorf("mask sentinel destroyed by redaction: %s", masked)
 	}
 }
+
+func TestLazyStart_DependencyHookFiresWhenTargetFails(t *testing.T) {
+	// A dependency that started before the target's cold start
+	// failed must still get its completion hook: the hook is the
+	// only registration path for a cold-started plugin's resources,
+	// and nothing re-fires it later in the session. Gating it on
+	// the overall walk error leaves the dependency running with
+	// callable tools but no resources until a manual reload.
+	resolve, _ := countingResolver("pw")
+	m, dir := lazyTestManager(t, resolve)
+	encryptEnvFile(t, filepath.Join(dir, "env.d"), "cold", "pw")
+	encryptEnvFile(t, filepath.Join(dir, "env.d"), "bad", "other")
+	badDep := strings.ReplaceAll(coldDepManifest, "cold-dep", "bad-dep")
+	badDep = strings.ReplaceAll(badDep, "cold_dep_tool", "bad_dep_tool")
+	badDep = strings.ReplaceAll(badDep, "credential_group: cold", "credential_group: bad")
+	createPluginWithManifest(t, dir, "cold-plugin", coldManifest)
+	createPluginWithManifest(t, dir, "bad-dep", badDep)
+
+	if err := m.Discover([]string{dir}, ""); err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if err := m.LoadAll(context.Background()); err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	m.StartPending(context.Background())
+
+	hooked := make(chan string, 4)
+	m.OnPluginStarted(func(name string, _ *Handle) {
+		hooked <- name
+	})
+
+	if err := m.StartCold(context.Background(), "bad-dep"); err == nil {
+		t.Fatal("expected the dependent's start to fail (wrong password)")
+	}
+	if m.IsCold("cold-plugin") {
+		t.Fatal("dependency must have been started before the dependent failed")
+	}
+
+	// The hook fires from the detached flight goroutine, shortly
+	// after StartCold returns.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case name := <-hooked:
+			if name == "cold-plugin" {
+				return // pass
+			}
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	t.Fatal("completion hook never fired for the started dependency")
+}
+
+func TestLazyStart_SlowStartedHookDoesNotWedgeOtherStarts(t *testing.T) {
+	// The completion hook must fire outside reloadMu and after the
+	// flight's done channel closes: a slow (or stuck) server
+	// callback must not block other cold starts, reloads, or joined
+	// callers.
+	park := make(chan struct{})
+	resolve, _ := countingResolver("pw")
+	m, dir := lazyTestManager(t, resolve)
+	manifestA := strings.ReplaceAll(strings.ReplaceAll(coldManifest, "cold-plugin", "plug-a"), "cold_tool", "plug_a_tool")
+	manifestB := strings.ReplaceAll(strings.ReplaceAll(coldManifest, "cold-plugin", "plug-b"), "cold_tool", "plug_b_tool")
+	createPluginWithManifest(t, dir, "plug-a", manifestA)
+	createPluginWithManifest(t, dir, "plug-b", manifestB)
+
+	if err := m.Discover([]string{dir}, ""); err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if err := m.LoadAll(context.Background()); err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	m.StartPending(context.Background())
+
+	m.OnPluginStarted(func(name string, _ *Handle) {
+		if name == "plug-a" {
+			<-park
+		}
+	})
+
+	errA := startColdAsync(m, "plug-a")
+	// Wait for A's start to complete (handle inserted); its hook is
+	// now parked.
+	deadline := time.Now().Add(5 * time.Second)
+	for m.IsCold("plug-a") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if m.IsCold("plug-a") {
+		t.Fatal("plug-a did not start")
+	}
+
+	// An unrelated cold start must complete while A's hook is
+	// parked — this is the lock-discipline oracle.
+	start := time.Now()
+	if err := m.StartCold(context.Background(), "plug-b"); err != nil {
+		t.Fatalf("StartCold(plug-b) behind a parked hook: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("unrelated cold start blocked %s behind the parked started-hook", elapsed)
+	}
+
+	close(park)
+	if err := <-errA; err != nil {
+		t.Fatalf("plug-a start: %v", err)
+	}
+}

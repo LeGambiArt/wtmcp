@@ -157,6 +157,16 @@ func New(version string, manager *plugin.Manager, cfg *config.Config, index *Too
 
 	// Register resources from resource provider plugins
 	RegisterPluginResources(srv, manager, collector)
+	// Cold-start completion hook: the startup registration above is
+	// a no-op for cold plugins (no handle yet), so the manager fires
+	// this for every plugin it brings up — including dependencies
+	// and starts whose caller abandoned mid-unlock. registerHandleResources
+	// is idempotent (map-keyed by URI) and mcp-go emits
+	// resources/list_changed per AddResource. The hook runs outside
+	// the manager's locks; a slow registration delays no other start.
+	manager.OnPluginStarted(func(name string, handle *plugin.Handle) {
+		registerHandleResources(srv, name, handle, collector)
+	})
 
 	// Built-in management tools
 	registerManagementTools(deps)
@@ -384,18 +394,11 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 					err := mgr.StartCold(ctx, plugName)
 					if err == nil {
 						sendColdStartProgress(ctx, srv, req, 1, "plugin "+plugName+" started")
-						// Single re-dispatch after the start.
+						// Single re-dispatch after the start. Resource
+						// registration is owned by the manager's completion
+						// hook (see New): it fires for every brought-up
+						// plugin, not just this caller's synchronous success.
 						plugName, handle = mgr.CallTool(ctx, toolName)
-						if handle != nil && manifest.ProvidesResources() {
-							// Resource providers register their resources
-							// at startup (RegisterPluginResources runs after
-							// StartPending, which starts nothing under lazy
-							// start) — a cold-started provider must register
-							// here. Map-keyed by URI: idempotent, and
-							// mcp-go emits resources/list_changed for each
-							// AddResource automatically.
-							registerHandleResources(srv, plugName, handle, collector)
-						}
 					} else {
 						sendColdStartProgress(ctx, srv, req, 1, "plugin "+plugName+" failed to start")
 						log.Printf("[%s] cold start failed: %v", plugName, err)
