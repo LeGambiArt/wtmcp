@@ -59,8 +59,18 @@ type Manager struct {
 	envDir         string
 	envLoadOpts    config.EnvLoadOptions
 	vaultPassword  func(vaultID string) ([]byte, error)
-	secureTracker  *securefile.Tracker
-	authReg        *auth.Registry
+	// vaultEnvFiles holds the value of WTMCP_VAULT_PASSWORD_FILE (a
+	// file path), snapshotted at construction: the resolver consumes
+	// and unsets it on first read, so at sanitize time it is gone
+	// from the environment. sanitizeReason redacts it from
+	// LLM-visible reasons. Per-ID vars (WTMCP_VAULT_PASSWORD_<ID>)
+	// carry the password itself, never a path, and are deliberately
+	// NOT collected: a password used as a redaction needle would be
+	// disclosed by where the marker lands, and would break the
+	// "vault password" mask when it is a substring of it.
+	vaultEnvFiles []string
+	secureTracker *securefile.Tracker
+	authReg       *auth.Registry
 
 	// Lazy-start state (cold plugins). Cold starts run under
 	// coldCtx — manager-owned, cancelled by ShutdownAll — so a
@@ -142,6 +152,7 @@ func NewManager(authReg *auth.Registry, p *proxy.Proxy, c cache.Store, cfg *conf
 		envDir:         envDir,
 		envLoadOpts:    envLoadOpts,
 		vaultPassword:  envLoadOpts.VaultPassword,
+		vaultEnvFiles:  vaultPasswordEnvFiles(),
 		secureTracker:  securefile.NewTracker(),
 		authReg:        authReg,
 		proxy:          p,
@@ -1278,6 +1289,12 @@ func (m *Manager) sanitizeReason(reason string) string {
 	if m.cfg != nil && m.cfg.Secrets.VaultPasswordFile != "" {
 		reason = strings.ReplaceAll(reason, m.cfg.Secrets.VaultPasswordFile, "<vault-password-file>")
 	}
+	// Env-var password file paths never appear in cfg: the resolver
+	// reads WTMCP_VAULT_PASSWORD_FILE (and per-ID variants) and
+	// unsets them, so they were snapshotted at construction.
+	for _, path := range m.vaultEnvFiles {
+		reason = strings.ReplaceAll(reason, path, "<vault-password-file>")
+	}
 	if m.cfg == nil {
 		return reason
 	}
@@ -2312,4 +2329,21 @@ func (m *Manager) CredentialService() *credentials.Service {
 // the keyring is unavailable.
 func (m *Manager) TokenEncryption() *credentials.TokenEncryption {
 	return m.tokenEncryption
+}
+
+// vaultPasswordEnvFiles snapshots the value of the env var that
+// carries a vault password file path: WTMCP_VAULT_PASSWORD_FILE.
+// Captured at manager construction, before the first resolve
+// consumes and unsets it, so sanitizeReason can redact the path
+// from LLM-visible reasons. Per-ID vars
+// (WTMCP_VAULT_PASSWORD_<ID>) hold the password itself, not a
+// path, and must never be collected: using a password as a
+// redaction needle would disclose it through the marker's
+// position and could destroy the vault-failure mask substring.
+func vaultPasswordEnvFiles() []string {
+	var paths []string
+	if val := os.Getenv("WTMCP_VAULT_PASSWORD_FILE"); val != "" {
+		paths = append(paths, val)
+	}
+	return paths
 }

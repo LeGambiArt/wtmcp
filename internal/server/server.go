@@ -214,12 +214,27 @@ func vaultFailureText(plugName string) string {
 		"unlock; otherwise fix the source and reload.", plugName, plugName)
 }
 
+// vaultSourceFailure reports whether a disable reason originates
+// from a vault password SOURCE — a broker exec or a keyring read.
+// Only those failures warrant the masked vaultFailureText: their
+// verbatim reasons can carry argv, stderr tails, and host paths,
+// and their recovery is the retry window or a restart.
+// Configuration errors ("vault password file: ... mode 0644 ...",
+// "no vault password configured — set ...") keep their sanitized,
+// actionable text instead: their fix is not "wait and retry the
+// unlock", and replacing the reason hides the exact chmod or
+// config edit the operator needs.
+func vaultSourceFailure(reason string) bool {
+	return strings.Contains(reason, "vault password command") ||
+		strings.Contains(reason, "vault password keyring")
+}
+
 // disabledPluginText renders the canonical disabled-plugin message.
 // Vault password source failures are masked entirely (see
 // vaultFailureText); every other reason is already sanitized by
 // disablePlugin.
 func disabledPluginText(plugName, reason string) string {
-	if strings.Contains(reason, "vault password") {
+	if vaultSourceFailure(reason) {
 		return vaultFailureText(plugName)
 	}
 	return fmt.Sprintf("plugin %s is disabled: %s", plugName, reason)
@@ -236,7 +251,7 @@ func coldStartFailureText(mgr *plugin.Manager, plugName string, err error) strin
 	// chain): sanitize the chain the same way disable reasons are
 	// sanitized, and mask vault password failures the same way.
 	msg := mgr.SanitizeError(err.Error())
-	if strings.Contains(msg, "vault password") {
+	if vaultSourceFailure(msg) {
 		return vaultFailureText(plugName)
 	}
 	return fmt.Sprintf("plugin %s failed to start: %s", plugName, msg)
@@ -596,7 +611,7 @@ func registerDisabledPluginTools(srv *mcpserver.MCPServer, disabled map[string]p
 			// vaultFailureText): the verbatim reason teaches the model
 			// to run the broker itself, and it stays in the server log.
 			clientReason := sanitizeContent(dp.Reason)
-			if strings.Contains(dp.Reason, "vault password") {
+			if vaultSourceFailure(dp.Reason) {
 				// Vault failures carry their own reload guidance (see
 				// vaultFailureText); the generic suffix would duplicate
 				// it.
@@ -614,7 +629,7 @@ func registerDisabledPluginTools(srv *mcpserver.MCPServer, disabled map[string]p
 			}
 
 			reason := auditor.ScrubErrorText(dp.Reason)
-			if strings.Contains(dp.Reason, "vault password") {
+			if vaultSourceFailure(dp.Reason) {
 				reason = strings.TrimPrefix(vaultFailureText(pluginName), fmt.Sprintf("plugin %s is disabled: ", pluginName))
 			}
 			name := pluginName
@@ -648,7 +663,7 @@ func registerManagementTools(deps *serverDeps) {
 					plugins = append(plugins, map[string]any{
 						"name":             name,
 						"status":           "disabled",
-						"reason":           dp.Reason,
+						"reason":           disabledPluginText(name, dp.Reason),
 						"credential_group": manifest.CredentialGroup,
 						"tools":            len(manifest.Tools),
 					})
@@ -720,8 +735,17 @@ func registerManagementTools(deps *serverDeps) {
 					return frameErrorResult(fmt.Sprintf("invalid plugin name: %v", err)), nil
 				}
 				if err := ReloadPlugin(ctx, srv, mgr, cfg, name, index, collector, auditor, rateLimiter, framer, toolOwners); err != nil {
-					errText := auditor.ScrubErrorText(err.Error())
-					return frameErrorResult(errText), nil
+					log.Printf("[server] plugin_reload %s failed: %v", name, err)
+					// Never the raw error chain back to the model: vault
+					// failure text points the model at this tool, so an
+					// unmasked reply would hand it the broker argv, stderr,
+					// and host paths right back. Sanitize first, then mask
+					// vault failures the same way the dispatch path does.
+					msg := mgr.SanitizeError(err.Error())
+					if vaultSourceFailure(msg) {
+						return frameErrorResult(vaultFailureText(name)), nil
+					}
+					return frameErrorResult(auditor.ScrubErrorText(msg)), nil
 				}
 				return sanitizedTextResult(fmt.Sprintf("plugin %s reloaded", name)), nil
 			},

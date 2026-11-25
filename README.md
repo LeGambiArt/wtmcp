@@ -529,7 +529,12 @@ Behavior:
   controls the inherited environment and a script-based broker
   (e.g. `pass`) would otherwise execute attacker code inside the
   password-producing process. Brokers that legitimately need any
-  of these variables will not work.
+  of these variables will not work. The filter is best-effort
+  defense in depth, not a boundary: the same spawner controls
+  `WTMCP_WORKDIR`/`HOME` (and therefore which config.yaml — and
+  broker — wtmcp loads), and multi-binary brokers resolve their
+  children through the inherited `PATH`. Treat config.yaml as
+  code and the spawn environment as trusted input.
 - The command runs with your user's privileges — treat config.yaml
   as code. The broker's file argument (for example the `.age` path)
   is not validated by wtmcp; its permissions are your
@@ -682,11 +687,14 @@ plugins:
   with short tool-call timeouts should raise them for
   broker-backed setups, or watch for the `notifications/progress`
   message sent when the request carries a progress token.
-- A failed unlock disables the plugin with the resolver's reason
-  (visible in the tool result and `plugin_list`). Broker failures
-  are retried after 60 seconds (max 3 consecutive): fix the cause
-  (e.g. re-enter the YubiKey PIN), then `plugin_reload` after the
-  retry window recovers the plugin without a restart.
+- A failed unlock disables the plugin. The tool result and
+  `plugin_list` show a masked recovery hint (the verbatim reason
+  stays in the server log and `wtmcpctl check`); the model is
+  steered to `plugin_reload` after the retry window, and its
+  reply is masked the same way. Broker failures are retried after
+  60 seconds (max 3 consecutive): fix the cause (e.g. re-enter the
+  YubiKey PIN), then `plugin_reload` after the retry window
+  recovers the plugin without a restart.
 - A caller that cancels mid-unlock does **not** disable the plugin;
   the next call retries.
 - `plugin_reload` on a cold plugin is a no-op — the reload control

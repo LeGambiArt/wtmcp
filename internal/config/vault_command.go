@@ -37,10 +37,15 @@ const vaultCommandWaitDelay = 5 * time.Second
 // hooks and loader overrides. pass (bash), Python and Node
 // wrappers are all README-blessed brokers, so BASH_ENV or
 // PYTHONPATH in the inherited environment would capture the
-// password from inside the password-producing process. The broker
-// keeps everything else it inherits (PATH is irrelevant — argv[0]
-// is absolute; HOME, D-Bus and agent sockets are needed by real
-// brokers).
+// password from inside the password-producing process.
+//
+// The filter is best-effort defense in depth, not a boundary: the
+// spawner also controls WTMCP_WORKDIR/HOME and therefore which
+// config.yaml (and thus which broker command) wtmcp loads, and
+// multi-binary brokers (e.g. pass invoking gpg) resolve their
+// children through the inherited PATH, which is kept because real
+// brokers need it. Treat config.yaml as code and the spawn
+// environment as trusted input.
 var brokerEnvDenylist = []string{
 	"BASH_ENV", "ENV", "BASHOPTS", "SHELLOPTS",
 	"PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT",
@@ -208,7 +213,10 @@ func runVaultPasswordCommand(parent context.Context, argv []string, vaultID stri
 	for i, a := range argv {
 		expanded, err := expandTilde(a)
 		if err != nil {
-			return nil, err
+			// Carry the source prefix like every other error from
+			// this source: the server's vault-failure masking keys on
+			// it, and the reason contains a config-sourced path.
+			return nil, fmt.Errorf("vault password command: %w", err)
 		}
 		args[i] = expanded
 	}

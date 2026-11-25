@@ -1138,3 +1138,57 @@ func TestLazyStart_DirErrorDoesNotPoisonOtherGroups(t *testing.T) {
 		t.Fatal("other-plugin should have started after the fix")
 	}
 }
+
+func TestLazyStart_SanitizeReasonRedactsPasswordFileEnvVars(t *testing.T) {
+	// The env-var password file path (WTMCP_VAULT_PASSWORD_FILE)
+	// never appears in cfg: the resolver consumes and unsets it on
+	// first read. The manager snapshots it at construction, so
+	// sanitizeReason must redact it even though os.Getenv at
+	// sanitize time would return nothing.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	defaultPath := home + "/.config/wtmcp/vault-pass"
+	t.Setenv("WTMCP_VAULT_PASSWORD_FILE", defaultPath)
+	resolve, _ := countingResolver("pw")
+	m, _ := lazyTestManager(t, resolve)
+
+	reason := fmt.Sprintf("vault password file %s: open: permission denied", defaultPath)
+	got := m.sanitizeReason(reason)
+	if strings.Contains(got, defaultPath) || strings.Contains(got, home) {
+		t.Errorf("reason leaks the env-var password file path: %s", got)
+	}
+	if !strings.Contains(got, "<vault-password-file>") {
+		t.Errorf("reason must redact to <vault-password-file>, got: %s", got)
+	}
+}
+
+func TestLazyStart_SanitizeReasonIgnoresPerIDPasswordEnvVars(t *testing.T) {
+	// Per-ID vars (WTMCP_VAULT_PASSWORD_<ID>) carry the password
+	// itself, never a path. The manager must NOT collect them: a
+	// password used as a redaction needle is disclosed by where
+	// the marker lands in known template text, and a password that
+	// is a substring of "vault password" would destroy the vault
+	// failure mask at every strings.Contains site.
+	t.Setenv("WTMCP_VAULT_PASSWORD_PROD", "env")
+	resolve, _ := countingResolver("pw")
+	m, _ := lazyTestManager(t, resolve)
+
+	for _, name := range m.vaultEnvFiles {
+		if name == "env" {
+			t.Fatal("per-ID password value collected as a redaction needle")
+		}
+	}
+
+	reason := "[env.d directory] env.d/jira.env has mode 0644"
+	got := m.sanitizeReason(reason)
+	if got != reason {
+		t.Errorf("sanitizeReason must not treat a per-ID password as a needle: %s", got)
+	}
+
+	masked := m.sanitizeReason("vault password command failed: exit status 1")
+	if !strings.Contains(masked, "vault password") {
+		t.Errorf("mask sentinel destroyed by redaction: %s", masked)
+	}
+}

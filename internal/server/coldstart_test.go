@@ -267,6 +267,49 @@ func TestColdStartFailureText_Classification(t *testing.T) {
 			err:  plugin.ErrShuttingDown,
 			want: "plugin p is still starting, try again shortly",
 		},
+		{
+			// A file-source configuration error keeps its sanitized,
+			// actionable text: the fix is a chmod (or a config edit),
+			// not "wait and retry the unlock" — the masked recovery
+			// hint would hide the exact command the operator needs.
+			name:           "file permission not masked",
+			disabledReason: "vault password file /home/x/pass.txt has permissions 0644, must not be accessible by group/other",
+			err:            fmt.Errorf("env group grp: vault password file /home/x/pass.txt has permissions 0644"),
+			want:           "plugin p is disabled: vault password file /home/x/pass.txt has permissions 0644",
+			wantInfix:      true,
+			notWant:        "the vault password source failed",
+		},
+		{
+			// Missing configuration is actionable text, not a source
+			// failure: the fix is setting a source, not retrying an
+			// unlock.
+			name:           "not configured not masked",
+			disabledReason: "no vault password configured — set WTMCP_VAULT_PASSWORD, WTMCP_VAULT_PASSWORD_FILE, or secrets.vault_password_command",
+			err:            fmt.Errorf("no vault password configured"),
+			want:           "plugin p is disabled: no vault password configured",
+			wantInfix:      true,
+			notWant:        "the vault password source failed",
+		},
+		{
+			// Keyring source failures stay masked like command ones.
+			name:           "keyring failure masked",
+			disabledReason: "env group grp: vault password keyring entry wtmcp.__vault__/k not found",
+			err:            fmt.Errorf("env group grp: vault password keyring entry wtmcp.__vault__/k not found"),
+			want:           "plugin p is disabled: the vault password source failed",
+			wantInfix:      true,
+			notWant:        "wtmcp.__vault__",
+		},
+		{
+			// A wrong-password decryption failure carries no "vault
+			// password" marker: sanitized but NOT masked. Pinned so the
+			// deferred typed-error refactor keeps (or deliberately
+			// changes) this classification, rather than shifting it by
+			// accident.
+			name:           "wrong password not masked",
+			disabledReason: "decrypt env.d/grp.env: cipher: message authentication failed",
+			err:            fmt.Errorf("decrypt env.d/grp.env: cipher: message authentication failed"),
+			want:           "plugin p is disabled: decrypt env.d/grp.env: cipher: message authentication failed",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -471,5 +514,130 @@ tools:
 	}
 	if !sawListChanged {
 		t.Error("missing resources/list_changed notification after cold-start registration")
+	}
+}
+
+func (f *coldServerFixture) callWithArgs(ctx context.Context, t *testing.T, session mcpserver.ClientSession, tool string, args map[string]any) (string, bool) {
+	t.Helper()
+	sctx := f.srv.WithContext(ctx, session)
+	resp := callToolWithArgs(sctx, f.srv, tool, args)
+	return extractToolText(resp)
+}
+
+// TestPluginReload_VaultFailureMasked pins the recovery-path
+// contract: the masked vault failure text tells the model to call
+// plugin_reload, so that tool's error reply must be masked too —
+// it re-reads the env group and gets the same raw chain (broker
+// argv, home paths, stderr) back from the resolver.
+func TestPluginReload_VaultFailureMasked(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	broker := filepath.Join(home, ".config", "wtmcp-test-broker")
+	rawErr := fmt.Sprintf("env group grp: vault password command failed: %s decrypt: exit status 1; stderr: \"boom\"", broker)
+	resolve := func(_ string) ([]byte, error) {
+		return nil, errors.New(rawErr)
+	}
+	f := coldServer(t, resolve)
+	f.mgr.SetVaultPasswordCommandForTest([]string{broker, "decrypt"})
+
+	if _, isErr := f.call(context.Background(), t, &mockPlainSession{}, "cold_tool"); !isErr {
+		t.Fatal("cold tool call must fail and disable the plugin")
+	}
+
+	text, isErr := f.callWithArgs(context.Background(), t, &mockPlainSession{},
+		"plugin_reload", map[string]any{"name": "cold-plugin"})
+	if !isErr {
+		t.Fatalf("plugin_reload must fail, got: %s", text)
+	}
+	if strings.Contains(text, home) {
+		t.Errorf("plugin_reload reply leaks home paths: %s", text)
+	}
+	if strings.Contains(text, "stderr") || strings.Contains(text, "boom") {
+		t.Errorf("plugin_reload reply leaks broker stderr: %s", text)
+	}
+	if strings.Contains(text, "wtmcp-test-broker") {
+		t.Errorf("plugin_reload reply must not name the broker or its argv: %s", text)
+	}
+	if !strings.Contains(text, "vault password source failed") {
+		t.Errorf("plugin_reload reply must carry the masked vault text: %s", text)
+	}
+}
+
+// TestPluginReload_NonVaultErrorSurfacesSanitized pins the negative
+// control: ordinary (non-vault) reload failures must still surface
+// to the model, sanitized — the vault masking must not swallow
+// them.
+func TestPluginReload_NonVaultErrorSurfacesSanitized(t *testing.T) {
+	resolve := func(_ string) ([]byte, error) { return []byte("pw"), nil }
+	f := coldServer(t, resolve)
+
+	// A loose env.d file mode is a non-vault failure: it disables
+	// the plugin on cold start, and the reload's env re-read fails
+	// the same way. The reply must surface the (sanitized) reason —
+	// the vault masking must not swallow it.
+	if err := os.Chmod(filepath.Join(f.dir, "env.d", "grp.env"), 0o644); err != nil { //nolint:gosec // intentionally insecure for test
+		t.Fatal(err)
+	}
+	if _, isErr := f.call(context.Background(), t, &mockPlainSession{}, "cold_tool"); !isErr {
+		t.Fatal("cold tool call must fail on the loose file mode")
+	}
+	text, isErr := f.callWithArgs(context.Background(), t, &mockPlainSession{},
+		"plugin_reload", map[string]any{"name": "cold-plugin"})
+	if !isErr {
+		t.Fatalf("plugin_reload must fail on the loose mode, got: %s", text)
+	}
+	if strings.Contains(text, f.dir) {
+		t.Errorf("plugin_reload reply leaks the workdir path: %s", text)
+	}
+	if !strings.Contains(text, "mode") {
+		t.Errorf("plugin_reload reply must surface the sanitized reason, got: %s", text)
+	}
+	if strings.Contains(text, "vault password source failed") {
+		t.Errorf("plugin_reload reply must not vault-mask a non-vault failure: %s", text)
+	}
+}
+
+// TestPluginList_DisabledReasonMasked pins the plugin_list surface:
+// the reason for a vault-disabled plugin is masked like every other
+// LLM-visible path — the sanitized-but-verbatim reason teaches the
+// model to run the broker itself.
+func TestPluginList_DisabledReasonMasked(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	broker := filepath.Join(home, ".config", "wtmcp-test-broker")
+	rawErr := fmt.Sprintf("env group grp: vault password command failed: %s decrypt: exit status 1; stderr: \"boom\"", broker)
+	resolve := func(_ string) ([]byte, error) {
+		return nil, errors.New(rawErr)
+	}
+	f := coldServer(t, resolve)
+	f.mgr.SetVaultPasswordCommandForTest([]string{broker, "decrypt"})
+
+	if _, isErr := f.call(context.Background(), t, &mockPlainSession{}, "cold_tool"); !isErr {
+		t.Fatal("cold tool call must fail and disable the plugin")
+	}
+
+	text, _ := f.call(context.Background(), t, &mockPlainSession{}, "plugin_list")
+	var plugins []map[string]any
+	if err := json.Unmarshal([]byte(text), &plugins); err != nil {
+		t.Fatalf("plugin_list reply is not JSON: %v (%s)", err, text)
+	}
+	var reason string
+	for _, p := range plugins {
+		if p["name"] == "cold-plugin" {
+			reason, _ = p["reason"].(string)
+		}
+	}
+	if reason == "" {
+		t.Fatalf("cold-plugin entry missing from plugin_list: %s", text)
+	}
+	if strings.Contains(reason, home) || strings.Contains(reason, "wtmcp-test-broker") {
+		t.Errorf("plugin_list reason leaks the raw chain: %s", reason)
+	}
+	if !strings.Contains(reason, "vault password source failed") {
+		t.Errorf("plugin_list reason must be the masked vault text, got: %s", reason)
 	}
 }
