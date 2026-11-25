@@ -230,7 +230,9 @@ func vaultFailureText(plugName, reason string) string {
 	}
 	return body + fmt.Sprintf("If the unlock was denied or the PIN was mistyped, wait about a minute for "+
 		"the retry window and then call plugin_reload(name=%q) to retry the "+
-		"unlock; otherwise fix the source and reload.", target)
+		"unlock; otherwise fix the source and reload. If reload keeps "+
+		"failing with the same error, the retry budget is exhausted and "+
+		"the server must be restarted after fixing the source.", target)
 }
 
 // dependencyFromDisabledReason extracts the dependency name from a
