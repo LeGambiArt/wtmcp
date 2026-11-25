@@ -56,3 +56,12 @@ func (m *Manager) SetManifestError(name, reason string) {
 	}
 	m.manifestErrors[name] = reason
 }
+
+// SetLazyStartForTest marks the manager as running under lazy start,
+// so IsCold reports manifests without handles as cold.
+func (m *Manager) SetLazyStartForTest() {
+	if m.cfg == nil {
+		m.cfg = &config.Config{}
+	}
+	m.cfg.Plugins.LazyStart = true
+}
