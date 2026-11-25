@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/zalando/go-keyring"
 )
@@ -17,6 +18,11 @@ import (
 // Follows the `wtmcp.__probe__` precedent.
 const VaultKeyringService = "wtmcp.__vault__"
 
+// keyringGet is a var so tests substitute a blocking provider —
+// go-keyring's own mocks (MockInit/MockInitWithError) return
+// immediately and cannot express a wedged Secret Service daemon.
+var keyringGet = keyring.Get
+
 // readVaultPasswordKeyring reads the vault password from the OS
 // keyring (Linux Secret Service, macOS Keychain). The entry is
 // created out of band — the attribute name is `username`, which is
@@ -25,14 +31,46 @@ const VaultKeyringService = "wtmcp.__vault__"
 //	secret-tool store --label='wtmcp vault password' \
 //	    service wtmcp.__vault__ username default
 //
-// No caching: keyring reads are cheap and login-session scoped, and
-// re-reading picks up rotation. A missing entry is a hard error,
-// not a fall-through — an explicitly configured keyring source must
-// not silently downgrade to the weaker file sources (a typo or a
-// reset keyring would otherwise answer from a cleartext file while
-// the operator believes the password is login-protected).
-func readVaultPasswordKeyring(key string) ([]byte, error) {
-	value, err := keyring.Get(VaultKeyringService, key)
+// No success caching: keyring reads are cheap and login-session
+// scoped, and re-reading picks up rotation. The read is bounded by
+// the timeout: go-keyring's prompt handling blocks indefinitely on
+// a locked collection (secret_service.go waits on a prompt signal
+// with no timeout), and the resolution sits on the cold-start path
+// under the reload mutex. On timeout the goroutine is leaked by
+// design — a D-Bus call cannot be cancelled — and its late result
+// is discarded; the channel is buffered so the leak never blocks.
+// A missing entry is a hard error, not a fall-through — an
+// explicitly configured keyring source must not silently downgrade
+// to the weaker file sources (a typo or a reset keyring would
+// otherwise answer from a cleartext file while the operator
+// believes the password is login-protected).
+func readVaultPasswordKeyring(key string, timeout time.Duration) ([]byte, error) {
+	type keyringResult struct {
+		value string
+		err   error
+	}
+	ch := make(chan keyringResult, 1)
+	go func() {
+		value, err := keyringGet(VaultKeyringService, key)
+		ch <- keyringResult{value: value, err: err}
+	}()
+
+	select {
+	case res := <-ch:
+		return keyringValue(key, res.value, res.err)
+	case <-time.After(timeout):
+		// The error keeps the "vault password keyring" prefix so the
+		// server-side failure masking classifies it as a vault source
+		// failure (see vaultFailureText).
+		return nil, fmt.Errorf(
+			"vault password keyring %s/%s: read timed out after %s "+
+				"(Secret Service unresponsive or collection locked)",
+			VaultKeyringService, key, timeout)
+	}
+}
+
+// keyringValue validates a keyring read result.
+func keyringValue(key, value string, err error) ([]byte, error) {
 	if err != nil {
 		if errors.Is(err, keyring.ErrNotFound) {
 			return nil, fmt.Errorf(
