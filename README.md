@@ -677,9 +677,10 @@ plugins:
 ```
 
 - Plugins stay **cold** after startup: their tools still list
-  (from plugin.yaml), but no credentials are decrypted and no
-  handler process exists until first use. `plugin_list` shows
-  `cold` for them.
+  (from plugin.yaml) and are searchable via `tool_search`
+  (labeled `cold` in the category summary), but no credentials
+  are decrypted and no handler process exists until first use.
+  `plugin_list` shows `cold` for them.
 - The first tool call on a cold plugin pays: credential decryption
   (possibly the full vault unlock, bounded by
   `vault_password_command_timeout`), process start, and the init
