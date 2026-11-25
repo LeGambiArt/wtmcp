@@ -160,6 +160,9 @@ func TestColdStart_FailureTextSanitized(t *testing.T) {
 	if !strings.Contains(text, "retry window") {
 		t.Errorf("failure text must mention the retry window: %s", text)
 	}
+	if !strings.Contains(text, "retry budget is exhausted") {
+		t.Errorf("failure text must name the 3-strike cap and the restart requirement: %s", text)
+	}
 }
 
 // TestColdStart_HappyPathDispatch pins the primary user journey:
