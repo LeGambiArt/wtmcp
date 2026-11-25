@@ -95,7 +95,6 @@ func (m *Manager) ensureEnvGroup(group string) error {
 	m.handlesMu.RLock()
 	_, loaded := m.envGroups[group]
 	errMsg, failed := m.envErrors[group]
-	dirErr := m.envDirError
 	m.handlesMu.RUnlock()
 	if loaded {
 		return nil
@@ -138,19 +137,47 @@ func (m *Manager) ensureEnvGroup(group string) error {
 
 	var vars map[string]string
 	var err error
-	if dirErr != "" {
-		err = fmt.Errorf("env.d directory: %s", dirErr)
-	} else if info, statErr := os.Stat(m.envDir); statErr != nil {
+	// rawDirErr is non-empty when the env.d directory itself failed
+	// its check (as opposed to a group-level decrypt failure): the
+	// failure is directory-scoped and must outlive this group's
+	// error entry so Reload re-checks the directory. The check is
+	// always fresh — a previously recorded m.envDirError is a hint,
+	// not authority: the directory may have been fixed since, and a
+	// stale refusal would disable healthy groups in other
+	// credential groups with a wrong reason.
+	var rawDirErr string
+	if info, statErr := os.Stat(m.envDir); statErr != nil && !os.IsNotExist(statErr) {
+		rawDirErr = statErr.Error()
 		err = fmt.Errorf("env.d directory: %w", statErr)
-	} else if permErr := config.CheckPermissions(m.envDir, info); permErr != nil {
-		err = fmt.Errorf("env.d directory: %w", permErr)
-	} else {
+	} else if statErr == nil {
+		if permErr := config.CheckPermissions(m.envDir, info); permErr != nil {
+			rawDirErr = permErr.Error()
+			err = fmt.Errorf("env.d directory: %w", permErr)
+		}
+	}
+	if err == nil {
+		// A missing env.d directory means no groups (LoadSingleEnvGroup
+		// returns an empty map for a missing file), mirroring eager
+		// LoadEnvGroups semantics.
 		vars, err = config.LoadSingleEnvGroup(m.envDir, group, m.envLoadOpts)
 	}
 
 	m.handlesMu.Lock()
+	if rawDirErr == "" && m.envDirError != "" {
+		// The directory checks clean now; drop the sticky error the
+		// way a passing eager reload does.
+		m.envDirError = ""
+	}
 	if err != nil {
 		m.envErrors[group] = err.Error()
+		// A directory-level failure must also record envDirError:
+		// without it, a later Reload of a plugin disabled for an
+		// insecure env.d would skip the directory re-check and load
+		// the group from the still-insecure directory, where eager
+		// reloads refuse.
+		if rawDirErr != "" && m.envDirError == "" {
+			m.envDirError = rawDirErr
+		}
 	} else {
 		m.envGroups[group] = vars
 		delete(m.envErrors, group)

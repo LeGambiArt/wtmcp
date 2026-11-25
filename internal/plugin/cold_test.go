@@ -993,3 +993,148 @@ func TestLazyStart_RealBrokerFailureReasonSanitized(t *testing.T) {
 		t.Errorf("reason leaks the broker stderr tail: %s", dp.Reason)
 	}
 }
+
+func TestLazyStart_MissingEnvDirColdStartSucceeds(t *testing.T) {
+	// A missing env.d directory means no groups — eager
+	// LoadEnvGroups treats it the same way, and a user whose
+	// credentials live in the keyring or credentials directory may
+	// never create env.d at all.
+	resolve, count := countingResolver("pw")
+	m, dir := lazyTestManager(t, resolve)
+	// No encryptEnvFile: env.d does not exist.
+	createPluginWithManifest(t, dir, "cold-plugin", coldManifest)
+
+	if err := m.Discover([]string{dir}, ""); err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if err := m.LoadAll(context.Background()); err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	m.StartPending(context.Background())
+
+	if err := m.StartCold(context.Background(), "cold-plugin"); err != nil {
+		t.Fatalf("StartCold with missing env.d: %v", err)
+	}
+	if m.IsCold("cold-plugin") {
+		t.Fatal("plugin should be started after StartCold")
+	}
+	if got := count.Load(); got != 0 {
+		t.Fatalf("vault resolutions = %d; want 0 (nothing to decrypt)", got)
+	}
+	m.handlesMu.RLock()
+	vars := m.envGroups["cold"]
+	m.handlesMu.RUnlock()
+	if len(vars) != 0 {
+		t.Fatalf("env group = %v; want empty", vars)
+	}
+
+	// Reload parity: the reload path must treat the missing
+	// directory the same way (LoadSingleEnvGroup returns an empty
+	// group for a missing file).
+	if err := m.Reload(context.Background(), "cold-plugin"); err != nil {
+		t.Fatalf("reload after no-env.d start: %v", err)
+	}
+}
+
+func TestLazyStart_LooseEnvDirModeStillDisables(t *testing.T) {
+	// The IsNotExist carve-out must not swallow permission
+	// failures: a group-accessible env.d still disables the plugin,
+	// matching eager LoadEnvGroups.
+	resolve, _ := countingResolver("pw")
+	m, dir := lazyTestManager(t, resolve)
+	envDir := filepath.Join(dir, "env.d")
+	if err := os.MkdirAll(envDir, 0o755); err != nil { //nolint:gosec // intentionally insecure for test
+		t.Fatalf("mkdir: %v", err)
+	}
+	createPluginWithManifest(t, dir, "cold-plugin", coldManifest)
+
+	if err := m.Discover([]string{dir}, ""); err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if err := m.LoadAll(context.Background()); err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	m.StartPending(context.Background())
+
+	if err := m.StartCold(context.Background(), "cold-plugin"); err == nil {
+		t.Fatal("expected StartCold failure for loose env.d mode")
+	}
+	dp, ok := m.DisabledPlugins()["cold-plugin"]
+	if !ok {
+		t.Fatal("plugin should be disabled after env.d mode failure")
+	}
+	if !strings.Contains(dp.Reason, "0755") {
+		t.Errorf("disable reason = %q; want the mode error", dp.Reason)
+	}
+
+	// Reload must refuse while the directory is still insecure:
+	// re-enabling the plugin without the fix would load the group
+	// from a directory another local user can write to.
+	if err := m.Reload(context.Background(), "cold-plugin"); err == nil {
+		t.Fatal("reload must refuse while env.d mode is still loose")
+	} else if !strings.Contains(err.Error(), "env.d directory still has issues") {
+		t.Fatalf("reload error = %v; want the directory re-check refusal", err)
+	}
+	if _, still := m.DisabledPlugins()["cold-plugin"]; !still {
+		t.Fatal("plugin must stay disabled after the refused reload")
+	}
+
+	// Fixing the directory makes the reload succeed and re-enable
+	// the plugin — the recovery path the disable reason points at.
+	if err := os.Chmod(envDir, 0o700); err != nil { //nolint:gosec // test fixture
+		t.Fatalf("chmod: %v", err)
+	}
+	if err := m.Reload(context.Background(), "cold-plugin"); err != nil {
+		t.Fatalf("reload after chmod: %v", err)
+	}
+	if _, still := m.DisabledPlugins()["cold-plugin"]; still {
+		t.Fatal("plugin must be re-enabled after the directory is fixed")
+	}
+}
+
+func TestLazyStart_DirErrorDoesNotPoisonOtherGroups(t *testing.T) {
+	// A directory failure recorded by one group's cold start must
+	// not disable a different group's plugin with a stale reason
+	// after the operator fixes the directory: the check is always
+	// re-verified fresh, and the recorded envDirError is a hint for
+	// Reload's re-check, not authority over later cold starts.
+	resolve, _ := countingResolver("pw")
+	m, dir := lazyTestManager(t, resolve)
+	envDir := filepath.Join(dir, "env.d")
+	if err := os.MkdirAll(envDir, 0o755); err != nil { //nolint:gosec // intentionally insecure for test
+		t.Fatalf("mkdir: %v", err)
+	}
+	encryptEnvFile(t, envDir, "cold", "pw")
+	encryptEnvFile(t, envDir, "other", "pw")
+	createPluginWithManifest(t, dir, "cold-plugin", coldManifest)
+	otherManifest := strings.ReplaceAll(coldManifest, "cold-plugin", "other-plugin")
+	otherManifest = strings.ReplaceAll(otherManifest, "cold_tool", "other_tool")
+	otherManifest = strings.ReplaceAll(otherManifest, "credential_group: cold", "credential_group: other")
+	createPluginWithManifest(t, dir, "other-plugin", otherManifest)
+
+	if err := m.Discover([]string{dir}, ""); err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if err := m.LoadAll(context.Background()); err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	m.StartPending(context.Background())
+
+	if err := m.StartCold(context.Background(), "cold-plugin"); err == nil {
+		t.Fatal("expected StartCold failure for loose env.d mode")
+	}
+
+	// The operator fixes the directory.
+	if err := os.Chmod(envDir, 0o700); err != nil { //nolint:gosec // test fixture
+		t.Fatalf("chmod: %v", err)
+	}
+
+	// A different group's cold start must not inherit the stale
+	// directory error.
+	if err := m.StartCold(context.Background(), "other-plugin"); err != nil {
+		t.Fatalf("cold start after the directory was fixed: %v", err)
+	}
+	if m.IsCold("other-plugin") {
+		t.Fatal("other-plugin should have started after the fix")
+	}
+}
