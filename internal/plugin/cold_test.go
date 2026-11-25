@@ -1479,6 +1479,60 @@ func TestLazyStart_DirErrorDoesNotPoisonOtherGroups(t *testing.T) {
 	}
 }
 
+func TestLazyStart_SanitizeReasonRedactsPasswordFileEnvVars(t *testing.T) {
+	// The env-var password file path (WTMCP_VAULT_PASSWORD_FILE)
+	// never appears in cfg: the resolver consumes and unsets it on
+	// first read. The manager snapshots it at construction, so
+	// sanitizeReason must redact it even though os.Getenv at
+	// sanitize time would return nothing.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	defaultPath := home + "/.config/wtmcp/vault-pass"
+	t.Setenv("WTMCP_VAULT_PASSWORD_FILE", defaultPath)
+	resolve, _ := countingResolver("pw")
+	m, _ := lazyTestManager(t, resolve)
+
+	reason := fmt.Sprintf("vault password file %s: open: permission denied", defaultPath)
+	got := m.sanitizeReason(reason)
+	if strings.Contains(got, defaultPath) || strings.Contains(got, home) {
+		t.Errorf("reason leaks the env-var password file path: %s", got)
+	}
+	if !strings.Contains(got, "<vault-password-file>") {
+		t.Errorf("reason must redact to <vault-password-file>, got: %s", got)
+	}
+}
+
+func TestLazyStart_SanitizeReasonIgnoresPerIDPasswordEnvVars(t *testing.T) {
+	// Per-ID vars (WTMCP_VAULT_PASSWORD_<ID>) carry the password
+	// itself, never a path. The manager must NOT collect them: a
+	// password used as a redaction needle is disclosed by where
+	// the marker lands in known template text, and a password that
+	// is a substring of "vault password" would destroy the vault
+	// failure mask at every strings.Contains site.
+	t.Setenv("WTMCP_VAULT_PASSWORD_PROD", "env")
+	resolve, _ := countingResolver("pw")
+	m, _ := lazyTestManager(t, resolve)
+
+	for _, name := range m.vaultEnvFiles {
+		if name == "env" {
+			t.Fatal("per-ID password value collected as a redaction needle")
+		}
+	}
+
+	reason := "[env.d directory] env.d/jira.env has mode 0644"
+	got := m.sanitizeReason(reason)
+	if got != reason {
+		t.Errorf("sanitizeReason must not treat a per-ID password as a needle: %s", got)
+	}
+
+	masked := m.sanitizeReason("vault password command failed: exit status 1")
+	if !strings.Contains(masked, "vault password") {
+		t.Errorf("mask sentinel destroyed by redaction: %s", masked)
+	}
+}
+
 // coldTLSManifest declares mTLS credentials resolved from the env
 // group: CLIENT_CERT (plaintext file) and CLIENT_KEY (a
 // vault-encrypted file). The key's decrypt is the TLS-prep parking
@@ -1914,4 +1968,105 @@ func TestLazyStart_InsertGuardStopsLateHandle(t *testing.T) {
 		t.Fatal("flight did not return after the gate released")
 	}
 	assertNotLoadedAfterShutdown(t, m, "cold-plugin")
+}
+
+// TestLazyStart_SanitizeReasonDegenerateArgv pins the degenerate-argv
+// contract: the command source's argv is operator-controlled, and
+// the redaction must neither leak the username, nor corrupt
+// unrelated reason text, nor lose the exit code when an argv element
+// carries the stderr marker, nor eat flag prefixes.
+func TestLazyStart_SanitizeReasonDegenerateArgv(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	username := filepath.Base(home)
+
+	cases := []struct {
+		name    string
+		argv    []string
+		reason  string
+		want    string
+		notWant []string
+	}{
+		{
+			name:    "bare tilde redacts to tilde, not the username",
+			argv:    []string{"~"},
+			reason:  "vault password command failed: " + home + ": exit status 1",
+			want:    "vault password command failed: ~: exit status 1",
+			notWant: []string{home, username},
+		},
+		{
+			name:    "flag value redacts, keeping the flag prefix",
+			argv:    []string{"--config=/etc/wtmcp/vault.conf"},
+			reason:  "vault password command failed: --config=/etc/wtmcp/vault.conf: exit status 1",
+			want:    "vault password command failed: --config=vault.conf: exit status 1",
+			notWant: []string{"/etc/wtmcp/vault.conf"},
+		},
+		{
+			name: "argv element carrying the stderr marker must not drop the exit code",
+			argv: []string{"/usr/local/bin/broker", "; stderr: "},
+			reason: "vault password command failed: /usr/local/bin/broker \"; stderr: \": " +
+				"exit status 1; stderr: \"boom\"",
+			want:    `vault password command failed: broker "; stderr: ": exit status 1`,
+			notWant: []string{"boom", "/usr/local/bin/broker"},
+		},
+		{
+			name:    "relative debris is not a redaction needle",
+			argv:    []string{"a/b"},
+			reason:  "env group cold: unrelated prose about a table/beta ratio: exit status 1",
+			want:    "env group cold: unrelated prose about a table/beta ratio: exit status 1",
+			notWant: []string{"tablebeta"},
+		},
+		{
+			name:    "trailing-slash path redacts without corrupting longer paths",
+			argv:    []string{"/etc/vault/"},
+			reason:  "vault password command failed: /etc/vault/: /etc/vault/token unreadable: exit status 1",
+			want:    "vault password command failed: vault/: vault/token unreadable: exit status 1",
+			notWant: []string{"/etc/vault"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := sanitizeTestManager(t, tc.argv)
+			got := m.sanitizeReason(tc.reason)
+			if got != tc.want {
+				t.Errorf("sanitizeReason =\n  %q\nwant\n  %q", got, tc.want)
+			}
+			for _, bad := range tc.notWant {
+				if strings.Contains(got, bad) {
+					t.Errorf("sanitized reason leaks %q: %s", bad, got)
+				}
+			}
+		})
+	}
+}
+
+// sanitizeTestManager builds a manager whose config carries the given
+// broker argv, the only input sanitizeReason needs.
+func sanitizeTestManager(t *testing.T, argv []string) *Manager {
+	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.Secrets.VaultPasswordCommand = argv
+	return NewManager(nil, nil, nil, cfg, nil, nil, "", t.TempDir(), "", config.EnvLoadOptions{}, "")
+}
+
+// TestManager_ResetVaultRetryState pins the recovery wiring: the
+// manager calls the ID-less reset hook once, and a nil hook is a
+// no-op.
+func TestManager_ResetVaultRetryState(t *testing.T) {
+	var calls int
+	cfg := config.DefaultConfig()
+	m := NewManager(nil, nil, nil, cfg, nil, nil, "", t.TempDir(), "", config.EnvLoadOptions{}, "",
+		ManagerOptions{VaultReset: func() { calls++ }})
+
+	m.ResetVaultRetryState()
+	if calls != 1 {
+		t.Fatalf("reset calls = %d, want 1 (the sweep is ID-less: broker-served labels never appear in any config map)", calls)
+	}
+
+	// Nil hook: no-op, no panic.
+	m2 := NewManager(nil, nil, nil, config.DefaultConfig(), nil, nil, "", t.TempDir(), "", config.EnvLoadOptions{}, "")
+	m2.ResetVaultRetryState()
 }

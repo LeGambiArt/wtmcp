@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -11,6 +12,7 @@ import (
 	"github.com/LeGambiArt/wtmcp/internal/config"
 	"github.com/LeGambiArt/wtmcp/internal/plugin"
 	"github.com/LeGambiArt/wtmcp/internal/profile"
+	"github.com/LeGambiArt/wtmcp/internal/proxy"
 )
 
 func TestReloadDisabledPlugin_StubToolsRemoved(t *testing.T) {
@@ -627,5 +629,41 @@ func TestToolOwnerMap_RemoveTools(t *testing.T) {
 	}
 	if got := m.owner("b_run"); got != "beta" {
 		t.Errorf("b_run owner = %q, want beta (must survive)", got)
+	}
+}
+
+// TestReloadPlugin_DoesNotResetVaultRetryState pins the recovery
+// split: the vault retry-state reset belongs to the OPERATOR path
+// (control watcher) only. ReloadPlugin backs the plugin_reload MCP
+// tool, a surface a model can loop — clearing the strikes there
+// would defeat the retry budget that bounds exactly that loop.
+func TestReloadPlugin_DoesNotResetVaultRetryState(t *testing.T) {
+	var calls atomic.Int64
+	cfg := config.DefaultConfig()
+	mgr := plugin.NewManager(nil, proxy.New(nil, cfg.Plugins.MaxMessageSize, cfg.HTTP.Timeout),
+		nil, cfg, nil, nil, "", t.TempDir(), "",
+		config.EnvLoadOptions{}, "",
+		plugin.ManagerOptions{VaultReset: func() { calls.Add(1) }})
+	mgr.SetManifest("vaulted", &plugin.Manifest{
+		Name: "vaulted",
+		Tools: []plugin.ToolDef{
+			{Name: "vaulted_tool", Description: "t", Access: "read"},
+		},
+	})
+	mgr.SetDisabledPlugin("vaulted",
+		"env group vaulted: vault password command failed: /bin/false: exit status 1")
+
+	// Reload waits on the load-done latch; a bare manager never ran
+	// StartPending, so close it the way a started server would.
+	mgr.StartPending(context.Background())
+
+	index := NewToolIndex(mgr, false)
+	srv, _ := New("test", mgr, cfg, index, nil, nil, nil, nil, true)
+
+	if err := ReloadPlugin(context.Background(), srv, mgr, cfg, "vaulted", index, nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("ReloadPlugin: %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("ReloadPlugin (the plugin_reload tool path) must not reset the vault retry state: %d calls", calls.Load())
 	}
 }

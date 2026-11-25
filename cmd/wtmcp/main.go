@@ -170,13 +170,27 @@ func run(forceStdio bool) error {
 		logPath = filepath.Join(wd, "logs", "server.log")
 	}
 	logsDir := filepath.Dir(logPath)
-	if err := os.MkdirAll(logsDir, 0o700); err == nil {
-		if logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil { //nolint:gosec // log file in user's config dir
-			log.SetOutput(logFile)
-			log.SetFlags(log.LstdFlags | log.Lshortfile)
-			log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
-			fmt.Fprintf(os.Stderr, "wtmcp %s, log file at %s\n", Version, logPath)
+	_ = os.MkdirAll(logsDir, 0o700)                                                      // a failed mkdir falls through to the OpenFile error below
+	logFile, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // log file in user's config dir
+	if openErr != nil {
+		// The configured log path is unusable: fall back to a temp
+		// file, never the inherited stderr — under the stdio
+		// transport os.Stderr is the MCP client's pipe, and failure
+		// paths log verbatim broker detail (argv, stderr tails) that
+		// the masked texts deliberately keep away from
+		// client-visible surfaces. Both paths unusable (vanishingly
+		// rare) keeps stderr: the process must log somewhere.
+		if tmp, tmpErr := os.CreateTemp("", "wtmcp-server-*.log"); tmpErr == nil {
+			logFile = tmp
+			logPath = tmp.Name()
+			openErr = nil
 		}
+	}
+	if openErr == nil {
+		log.SetOutput(logFile)
+		log.SetFlags(log.LstdFlags | log.Lshortfile)
+		log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
+		fmt.Fprintf(os.Stderr, "wtmcp %s, log file at %s\n", Version, logPath)
 	}
 
 	// Load scoped env.d groups (not into process env)
@@ -330,6 +344,7 @@ func run(forceStdio bool) error {
 	}
 
 	mgrOpts.Decryptor = decryptor
+	mgrOpts.VaultReset = vaultCloser.ResetNegativeCache
 
 	dataDir := filepath.Join(wd, "data")
 	sbMgr, err := sandbox.NewManager(cfg.Sandbox, dataDir)

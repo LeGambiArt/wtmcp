@@ -215,24 +215,6 @@ func (c *VaultPasswordCloser) Cancel() {
 	c.r.cancel()
 }
 
-// ResetVaultID clears the command-source retry state (strikes and
-// the cached negative result) for one vault ID, plus the keyring
-// source's shared budget (its read is vault-ID-blind). A deliberate
-// recovery — plugin_reload of a plugin disabled by a vault failure —
-// calls it so the next resolve re-executes the broker instead of
-// answering from the definitive negative until restart.
-func (c *VaultPasswordCloser) ResetVaultID(id string) {
-	if c == nil || c.r == nil {
-		return
-	}
-	c.r.mu.Lock()
-	defer c.r.mu.Unlock()
-	delete(c.r.transientStrikes, id)
-	delete(c.r.cmdCache, id)
-	delete(c.r.transientStrikes, keyringCacheKey)
-	delete(c.r.cmdCache, keyringCacheKey)
-}
-
 // ResetNegativeCache clears every cached negative result and all
 // strike counters, keeping successes cached. A deliberate recovery
 // (plugin_reload of a vault-disabled plugin) re-attempts every

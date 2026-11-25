@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -161,20 +162,73 @@ func (w *ControlWatcher) processCommand(filename string) {
 		case "all", "":
 			result["status"] = "success"
 			var reloaded []string
-			var skipped []string
+			var skippedCold []string
+			var skippedStarting []string
+			failed := make(map[string]string)
+			// Sorted names for deterministic result files: the loop
+			// writes per-plugin entries, and map-iteration order
+			// would make the result file non-reproducible.
+			names := make([]string, 0, len(w.mgr.Manifests()))
 			for name := range w.mgr.Manifests() {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			// Same operator-only reset as the single-plugin branch.
+			// The sweep is ID-less, so ONE reset ahead of the loop
+			// covers every vault-disabled name (the per-name form
+			// re-swept per plugin and snapshotted DisabledPlugins()
+			// n times).
+			for _, dp := range w.mgr.DisabledPlugins() {
+				if vaultSourceFailure(dp.Reason) {
+					w.mgr.ResetVaultRetryState()
+					break
+				}
+			}
+			for _, name := range names {
 				if err := ReloadPlugin(ctx, w.srv, w.mgr, w.cfg, name, w.index, w.collector, w.auditor, w.rateLimiter, w.framer, w.toolOwners); err != nil {
 					// Cold plugins are a deliberate no-op under lazy
 					// start, not reload failures: counting them as
 					// errors would degrade every `reload all` to
-					// partial while any plugin is still cold.
-					if errors.Is(err, plugin.ErrPluginCold) || errors.Is(err, plugin.ErrPluginStarting) {
-						skipped = append(skipped, name)
+					// partial while any plugin is still cold. The
+					// skip states are reported separately — a merged
+					// "skipped" list cannot tell an operator whether
+					// a plugin needs a retry (starting) or nothing at
+					// all (cold); the single-plugin branch already
+					// distinguishes them.
+					if errors.Is(err, plugin.ErrPluginCold) {
+						skippedCold = append(skippedCold, name)
 						w.auditor.ControlAction(ctx, "reload", name, "skipped", "cold")
 						continue
 					}
-					result["status"] = "partial"
-					result["error"] = fmt.Sprintf("failed to reload %s: %v", name, err)
+					if errors.Is(err, plugin.ErrPluginStarting) {
+						skippedStarting = append(skippedStarting, name)
+						w.auditor.ControlAction(ctx, "reload", name, "skipped", "starting")
+						continue
+					}
+					if errors.Is(err, plugin.ErrShuttingDown) {
+						// Shutdown raced the reload: not a plugin
+						// defect and not operator-actionable — the
+						// manager is going away. Report it as a skip,
+						// mirroring the sentinel semantics everywhere
+						// else.
+						skippedStarting = append(skippedStarting, name)
+						w.auditor.ControlAction(ctx, "reload", name, "skipped", "shutdown")
+						continue
+					}
+					// Control result files are read by operator
+					// tooling, not only the server log: vault source
+					// failures get the same masked text as the
+					// plugin_reload tool reply, so the broker argv,
+					// stderr tails, and host paths stay out of the
+					// result file. The audit entry keeps the
+					// verbatim reason — it IS the server log.
+					msg := w.mgr.SanitizeError(err.Error())
+					if vaultSourceFailure(msg) {
+						msg = vaultFailureText(name, msg)
+					} else {
+						msg = w.auditor.ScrubErrorText(msg)
+					}
+					failed[name] = msg
 					w.auditor.ControlAction(ctx, "reload", name, "error", err.Error())
 				} else {
 					reloaded = append(reloaded, name)
@@ -182,8 +236,27 @@ func (w *ControlWatcher) processCommand(filename string) {
 				}
 			}
 			result["reloaded"] = reloaded
-			if len(skipped) > 0 {
-				result["skipped"] = skipped
+			if len(skippedCold) > 0 {
+				result["skipped_cold"] = skippedCold
+			}
+			if len(skippedStarting) > 0 {
+				result["skipped_starting"] = skippedStarting
+			}
+			if len(failed) > 0 {
+				result["status"] = "partial"
+				// Every failure is preserved per-plugin instead of
+				// overwriting one error slot; the summary names the
+				// first (sorted) failure so single-failure result
+				// files read like they used to.
+				result["failed"] = failed
+				first := ""
+				for _, name := range names {
+					if _, ok := failed[name]; ok {
+						first = name
+						break
+					}
+				}
+				result["error"] = fmt.Sprintf("failed to reload %s: %s", first, failed[first])
 			}
 		default:
 			if err := plugin.ValidatePluginName(pluginName); err != nil {
@@ -191,16 +264,42 @@ func (w *ControlWatcher) processCommand(filename string) {
 				result["error"] = fmt.Sprintf("invalid plugin name: %v", err)
 				break
 			}
+			// The vault retry-state reset is the OPERATOR's
+			// recovery path only: control results come from a
+			// trusted local watcher, while plugin_reload is an
+			// MCP-tool surface a model can loop — clearing the
+			// strikes there would defeat the retry budget that
+			// bounds exactly that loop (the masked recovery text
+			// points the model at the transient window, which needs
+			// no reset).
+			if dp, ok := w.mgr.DisabledPlugins()[pluginName]; ok && vaultSourceFailure(dp.Reason) {
+				w.mgr.ResetVaultRetryState()
+			}
 			if err := ReloadPlugin(ctx, w.srv, w.mgr, w.cfg, pluginName, w.index, w.collector, w.auditor, w.rateLimiter, w.framer, w.toolOwners); err != nil {
-				if errors.Is(err, plugin.ErrPluginCold) || errors.Is(err, plugin.ErrPluginStarting) {
+				if errors.Is(err, plugin.ErrPluginCold) {
 					result["status"] = "success"
 					result["plugin"] = pluginName
 					result["note"] = "plugin is cold (lazy start); nothing to reload"
 					w.auditor.ControlAction(ctx, "reload", pluginName, "skipped", "cold")
 					break
 				}
+				if errors.Is(err, plugin.ErrPluginStarting) {
+					result["status"] = "success"
+					result["plugin"] = pluginName
+					result["note"] = "plugin is still starting, try again shortly"
+					w.auditor.ControlAction(ctx, "reload", pluginName, "skipped", "starting")
+					break
+				}
+				// Same masking as the reload-all branch: the result
+				// file never carries the raw vault failure chain.
+				msg := w.mgr.SanitizeError(err.Error())
+				if vaultSourceFailure(msg) {
+					msg = vaultFailureText(pluginName, msg)
+				} else {
+					msg = w.auditor.ScrubErrorText(msg)
+				}
 				result["status"] = "error"
-				result["error"] = err.Error()
+				result["error"] = msg
 				w.auditor.ControlAction(ctx, "reload", pluginName, "error", err.Error())
 			} else {
 				result["status"] = "success"

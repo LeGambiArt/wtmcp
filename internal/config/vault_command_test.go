@@ -1628,66 +1628,6 @@ func TestVaultCommand_CancelUnblocksInFlightExec(t *testing.T) {
 	}
 }
 
-func TestVaultCommand_ResetVaultID(t *testing.T) {
-	// The retry cap latches a definitive negative: without a reset, a
-	// deliberate recovery (plugin_reload of a vault-disabled plugin)
-	// answers from the cache until restart — the opposite of what
-	// the masked recovery text promises. ResetVaultID must clear the
-	// strikes and the negative entry so the next resolve re-execs.
-	dir := t.TempDir()
-	countfile := filepath.Join(dir, "count")
-	t.Setenv("VAULT_TEST_COUNTFILE", countfile)
-	t.Setenv("VAULT_TEST_PAYLOAD", "pw")
-
-	cfg := vaultCommandConfig(t, vaultHelperCommand(t, "count-fail"))
-	resolve, closer := ResolveVaultPassword(cfg)
-	defer closer.Close() //nolint:errcheck
-
-	now := time.Now()
-	set := SetVaultClockForTest(func() time.Time { return now })
-	defer set()
-
-	// Burn the full retry budget: transient failures up to the cap,
-	// then the definitive negative.
-	for i := 0; i < vaultCommandTransientMax; i++ {
-		if _, err := resolve(""); err == nil {
-			t.Fatalf("resolve %d: expected failure", i)
-		}
-		now = now.Add(vaultCommandTransientRetry)
-	}
-	if n := len(readCountFile(t, countfile)); n != vaultCommandTransientMax {
-		t.Fatalf("execs before latch = %d, want %d", n, vaultCommandTransientMax)
-	}
-
-	// The negative is latched: the clock advances, the broker never
-	// runs again.
-	for i := 0; i < 2; i++ {
-		now = now.Add(vaultCommandTransientRetry)
-		if _, err := resolve(""); err == nil {
-			t.Fatal("latched negative must fail")
-		}
-	}
-	if got := len(readCountFile(t, countfile)); got != vaultCommandTransientMax {
-		t.Fatalf("latched negative re-exec'd: %d", got)
-	}
-
-	// The operator's recovery: reset, then the next resolve re-execs
-	// (and fails again — the broker is still broken — but it RAN).
-	closer.ResetVaultID("")
-	if _, err := resolve(""); err == nil {
-		t.Fatal("broker still failing: resolve must fail")
-	}
-	if got := len(readCountFile(t, countfile)); got != vaultCommandTransientMax+1 {
-		t.Fatalf("resolve after ResetVaultID exec'd %d times, want %d (re-exec after reset)",
-			got, vaultCommandTransientMax+1)
-	}
-
-	// Idempotent and nil-safe.
-	closer.ResetVaultID("")
-	var nilCloser *VaultPasswordCloser
-	nilCloser.ResetVaultID("")
-}
-
 // TestVaultCommand_ResetNegativeCache pins the sweep semantics on
 // ONE resolver: a broker that fails a specific vault ID while
 // serving another carries a cached success and a latched negative

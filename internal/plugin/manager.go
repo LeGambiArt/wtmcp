@@ -59,8 +59,18 @@ type Manager struct {
 	envDir         string
 	envLoadOpts    config.EnvLoadOptions
 	vaultPassword  func(vaultID string) ([]byte, error)
-	secureTracker  *securefile.Tracker
-	authReg        *auth.Registry
+	// vaultEnvFiles holds the value of WTMCP_VAULT_PASSWORD_FILE (a
+	// file path), snapshotted at construction: the resolver consumes
+	// and unsets it on first read, so at sanitize time it is gone
+	// from the environment. sanitizeReason redacts it from
+	// LLM-visible reasons. Per-ID vars (WTMCP_VAULT_PASSWORD_<ID>)
+	// carry the password itself, never a path, and are deliberately
+	// NOT collected: a password used as a redaction needle would be
+	// disclosed by where the marker lands, and would break the
+	// "vault password" mask when it is a substring of it.
+	vaultEnvFiles []string
+	secureTracker *securefile.Tracker
+	authReg       *auth.Registry
 
 	// Lazy-start state (cold plugins). Cold starts run under
 	// coldCtx — manager-owned, cancelled by ShutdownAll — so a
@@ -91,6 +101,11 @@ type Manager struct {
 	// decryptor handles both $ANSIBLE_VAULT and $WTMCP_VAULT files.
 	// Nil when no decryptor is configured (falls back to vaultPassword).
 	decryptor secrets.VaultDecryptor
+
+	// vaultReset clears the vault resolver's negative cache and
+	// strike counters (see ManagerOptions.VaultReset). Nil when
+	// unwired.
+	vaultReset func()
 }
 
 // ManagerOptions holds optional dependencies for the plugin manager.
@@ -107,6 +122,13 @@ type ManagerOptions struct {
 	// Decryptor handles both $ANSIBLE_VAULT and $WTMCP_VAULT files.
 	// When nil, falls back to VaultPassword callback (backward compat).
 	Decryptor secrets.VaultDecryptor
+
+	// VaultReset clears the vault resolver's negative cache and
+	// strike counters. Wired to VaultPasswordCloser.ResetNegativeCache;
+	// called by the reload recovery path so a deliberate
+	// plugin_reload re-attempts the unlock instead of answering from
+	// a latched negative until restart.
+	VaultReset func()
 }
 
 // NewManager creates a plugin manager. envErrors maps credential
@@ -140,6 +162,7 @@ func NewManager(authReg *auth.Registry, p *proxy.Proxy, c cache.Store, cfg *conf
 		envDir:         envDir,
 		envLoadOpts:    envLoadOpts,
 		vaultPassword:  envLoadOpts.VaultPassword,
+		vaultEnvFiles:  vaultPasswordEnvFiles(),
 		secureTracker:  securefile.NewTracker(),
 		authReg:        authReg,
 		proxy:          p,
@@ -155,6 +178,7 @@ func NewManager(authReg *auth.Registry, p *proxy.Proxy, c cache.Store, cfg *conf
 		m.credentialService = opts[0].CredentialService
 		m.tokenEncryption = opts[0].TokenEncryption
 		m.decryptor = opts[0].Decryptor
+		m.vaultReset = opts[0].VaultReset
 	}
 
 	return m
@@ -634,6 +658,19 @@ func (m *Manager) BeginShutdown() {
 	m.shuttingDown = true
 	m.handlesMu.Unlock()
 	m.coldCancel()
+}
+
+// ResetVaultRetryState clears the vault resolver's negative cache
+// and strike counters, so a deliberate recovery (plugin_reload of a
+// vault-disabled plugin) re-attempts every source instead of
+// answering from a latched negative until restart. The reset cannot
+// be keyed: broker-served vault labels never appear in any config
+// map. No-op when the reset hook is unwired.
+func (m *Manager) ResetVaultRetryState() {
+	if m.vaultReset == nil {
+		return
+	}
+	m.vaultReset()
 }
 
 // abortLoad undoes a Load that raced ShutdownAll: unregisters
@@ -1426,6 +1463,12 @@ func (m *Manager) sanitizeReason(reason string) string {
 	if m.cfg != nil && m.cfg.Secrets.VaultPasswordFile != "" {
 		reason = strings.ReplaceAll(reason, m.cfg.Secrets.VaultPasswordFile, "<vault-password-file>")
 	}
+	// Env-var password file paths never appear in cfg: the resolver
+	// reads WTMCP_VAULT_PASSWORD_FILE (and per-ID variants) and
+	// unsets them, so they were snapshotted at construction.
+	for _, path := range m.vaultEnvFiles {
+		reason = strings.ReplaceAll(reason, path, "<vault-password-file>")
+	}
 	if m.cfg == nil {
 		return reason
 	}
@@ -1445,20 +1488,49 @@ func (m *Manager) sanitizeReason(reason string) string {
 	// the stderr tail — full detail stays in the server log.
 	if len(m.cfg.Secrets.VaultPasswordCommand) > 0 {
 		home, _ := os.UserHomeDir() //nolint:errcheck // redaction is best-effort
-		for _, arg := range m.cfg.Secrets.VaultPasswordCommand {
-			expanded := arg
+		redactElem := func(elem string) {
+			expanded := elem
 			if home != "" {
-				if arg == "~" {
-					expanded = home
-				} else if strings.HasPrefix(arg, "~/") {
-					expanded = filepath.Join(home, strings.TrimPrefix(arg, "~/"))
+				if elem == "~" {
+					// Redact home to "~", never to its basename: the
+					// basename of home IS the username.
+					reason = strings.ReplaceAll(reason, home, "~")
+					return
+				}
+				if strings.HasPrefix(elem, "~/") {
+					expanded = filepath.Join(home, strings.TrimPrefix(elem, "~/"))
 				}
 			}
-			if expanded != "" {
-				reason = strings.ReplaceAll(reason, expanded, filepath.Base(expanded))
+			// Only absolute paths leak the filesystem layout, and only
+			// path-shaped needles redact safely: relative debris
+			// ("--flag", "a/b") would corrupt unrelated reason text as
+			// a substring needle while carrying no layout. A trailing
+			// slash would leave the absolute form un-redacted inside
+			// longer paths — trim it so "/etc/vault/" redacts
+			// "/etc/vault" everywhere.
+			expanded = strings.TrimSuffix(expanded, "/")
+			if !strings.HasPrefix(expanded, "/") || expanded == "/" {
+				return
 			}
+			reason = strings.ReplaceAll(reason, expanded, filepath.Base(expanded))
 		}
-		if i := strings.Index(reason, "; stderr: "); i >= 0 {
+		for _, arg := range m.cfg.Secrets.VaultPasswordCommand {
+			// A flag element (--config=/abs/path) is not path-shaped,
+			// but its VALUE is: redact the value, keeping the flag
+			// prefix (--config=/etc/wtmcp/vault.conf →
+			// --config=vault.conf) — skipping it would leak the whole
+			// path.
+			if eq := strings.LastIndex(arg, "="); eq >= 0 && strings.HasPrefix(arg[eq+1:], "/") {
+				redactElem(arg[eq+1:])
+				continue
+			}
+			redactElem(arg)
+		}
+		// Truncate at the LAST stderr marker: the broker's stderr
+		// tail follows the exit status, and an argv element containing
+		// the literal marker must not truncate the reason mid-argv
+		// and drop the exit code.
+		if i := strings.LastIndex(reason, "; stderr: "); i >= 0 {
 			reason = reason[:i]
 		}
 	}
@@ -2169,7 +2241,7 @@ func (m *Manager) topologicalSort() ([]string, map[string]string, error) {
 				}
 				if skipped[dep] {
 					// Use root cause from the dependency, not "depends on skipped"
-					reasons[name] = fmt.Sprintf("requires plugin %q which is disabled: %s", dep, reasons[dep])
+					reasons[name] = DisabledByDependencyPrefix + fmt.Sprintf("%q", dep) + DisabledByDependencyMiddle + reasons[dep]
 					skipped[name] = true
 					changed = true
 					break
@@ -2460,4 +2532,21 @@ func (m *Manager) CredentialService() *credentials.Service {
 // the keyring is unavailable.
 func (m *Manager) TokenEncryption() *credentials.TokenEncryption {
 	return m.tokenEncryption
+}
+
+// vaultPasswordEnvFiles snapshots the value of the env var that
+// carries a vault password file path: WTMCP_VAULT_PASSWORD_FILE.
+// Captured at manager construction, before the first resolve
+// consumes and unsets it, so sanitizeReason can redact the path
+// from LLM-visible reasons. Per-ID vars
+// (WTMCP_VAULT_PASSWORD_<ID>) hold the password itself, not a
+// path, and must never be collected: using a password as a
+// redaction needle would disclose it through the marker's
+// position and could destroy the vault-failure mask substring.
+func vaultPasswordEnvFiles() []string {
+	var paths []string
+	if val := os.Getenv("WTMCP_VAULT_PASSWORD_FILE"); val != "" {
+		paths = append(paths, val)
+	}
+	return paths
 }
