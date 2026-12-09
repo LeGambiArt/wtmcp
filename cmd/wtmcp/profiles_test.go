@@ -246,3 +246,41 @@ func TestProfileTransportOptionsWarnsUnprofiledHTTP(t *testing.T) {
 		})
 	}
 }
+
+// TestProfileTransportOptionsHTTPClientAuth verifies that profiles on the
+// streamable-http transport require client_auth: require. Anything weaker
+// lets a client connect without a certificate and fall through to the
+// default profile. client_auth: none with a server cert is a valid TLS
+// config, so only this transport-level check catches the combination.
+func TestProfileTransportOptionsHTTPClientAuth(t *testing.T) {
+	r := newTestResolver(t, "read-only")
+	for _, tc := range []struct {
+		name    string
+		tls     *config.ServerTLSConfig
+		wantErr bool
+	}{
+		{"no TLS", nil, true},
+		{"client_auth none", &config.ServerTLSConfig{ClientAuth: config.ClientAuthNone}, true},
+		{"client_auth request", &config.ServerTLSConfig{ClientAuth: config.ClientAuthRequest}, true},
+		{"client_auth require", &config.ServerTLSConfig{ClientAuth: config.ClientAuthRequire}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Server.Transport = config.TransportStreamableHTTP
+			cfg.Server.TLS = tc.tls
+			opts, err := profileTransportOptions(cfg, r, "")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected client_auth error, got %d options", len(opts))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(opts) != 1 {
+				t.Fatalf("expected the HTTP context option, got %d options", len(opts))
+			}
+		})
+	}
+}
