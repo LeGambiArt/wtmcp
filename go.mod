@@ -14,7 +14,7 @@ require (
 	github.com/LeGambiArt/go-arapuca v0.2.6
 	github.com/LeGambiArt/oauth2flow v0.2.0
 	github.com/alecthomas/chroma/v2 v2.27.0
-	github.com/charmbracelet/huh v1.0.0
+	github.com/charmbracelet/huh v1.0.1
 	github.com/charmbracelet/lipgloss v1.1.0
 	github.com/charmbracelet/x/term v0.2.2
 	github.com/golang-jwt/jwt/v5 v5.3.1
