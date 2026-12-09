@@ -113,6 +113,12 @@ at least one `.yaml` or `.yml` file. An unset environment variable that
 resolves the path to an empty string also stops startup. Only the implicit
 default directory may be missing or empty without enabling filtering.
 
+Unknown keys inside the `profiles:` section (e.g. a misspelled `dir`) are a
+startup error. Unknown top-level keys in `config.yaml` are logged as
+warnings, and the `streamable-http` transport warns when it starts with no
+profiles configured, so a misspelled `profiles:` heading does not silently
+expose every tool.
+
 ## Profile file format
 
 Each file in `profiles.d/` has two top-level keys: `definitions` (what a

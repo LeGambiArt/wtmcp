@@ -213,3 +213,36 @@ func TestProfileTransportOptionsStdioDefault(t *testing.T) {
 		}
 	})
 }
+
+// TestProfileTransportOptionsWarnsUnprofiledHTTP verifies that a network
+// transport started without profiles logs a warning: that state is also
+// what a misconfigured profiles section produces.
+func TestProfileTransportOptionsWarnsUnprofiledHTTP(t *testing.T) {
+	r, err := profile.NewResolver("", &config.ProfileLoadResult{})
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	for _, tc := range []struct {
+		transport string
+		wantWarn  bool
+	}{
+		{config.TransportStreamableHTTP, true},
+		{config.TransportStdio, false},
+	} {
+		t.Run(tc.transport, func(t *testing.T) {
+			var buf bytes.Buffer
+			log.SetOutput(&buf)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+			cfg := &config.Config{}
+			cfg.Server.Transport = tc.transport
+			opts, err := profileTransportOptions(cfg, r, "")
+			if err != nil || opts != nil {
+				t.Fatalf("unconfigured resolver: opts=%v err=%v", opts, err)
+			}
+			if got := strings.Contains(buf.String(), "no profiles configured"); got != tc.wantWarn {
+				t.Fatalf("warning logged = %v, want %v; log:\n%s", got, tc.wantWarn, buf.String())
+			}
+		})
+	}
+}

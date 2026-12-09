@@ -3,11 +3,14 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"log"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -399,6 +402,15 @@ func Load(configPath, workdir string) (*Config, error) {
 
 	var raw map[string]any
 	if err := yaml.Unmarshal(data, &raw); err == nil {
+		// The profiles section is security policy: a misspelled key
+		// (e.g. "dri:") would leave profiles.dir empty and silently fall
+		// back to the optional default directory, turning filtering and
+		// the client_auth requirement off. Reject unknown fields there.
+		if err := checkProfilesSection(raw); err != nil {
+			return nil, fmt.Errorf("parse config %s: %w", configPath, err)
+		}
+		warnUnknownTopLevelKeys(raw, configPath)
+
 		if sb, ok := raw["sandbox"].(map[string]any); ok {
 			if _, hasEnabled := sb["enabled"]; hasEnabled {
 				log.Printf("WARNING: sandbox.enabled was removed — sandbox is now always active "+
@@ -461,6 +473,57 @@ func Load(configPath, workdir string) (*Config, error) {
 
 	applyWorkdirDefaults(cfg, workdir)
 	return cfg, nil
+}
+
+// checkProfilesSection strictly re-decodes the profiles section of a
+// parsed config.yaml, rejecting unknown fields. The rest of config.yaml
+// stays lenient so stale keys from older releases do not break startup.
+func checkProfilesSection(raw map[string]any) error {
+	section, ok := raw["profiles"]
+	if !ok || section == nil {
+		return nil
+	}
+	b, err := yaml.Marshal(section)
+	if err != nil {
+		return fmt.Errorf("profiles: %w", err)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	var p ProfilesConfig
+	if err := dec.Decode(&p); err != nil {
+		return fmt.Errorf("profiles: %w", err)
+	}
+	return nil
+}
+
+// configTopLevelKeys returns the YAML keys of the top-level Config fields.
+func configTopLevelKeys() map[string]bool {
+	keys := make(map[string]bool)
+	t := reflect.TypeFor[Config]()
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("yaml"), ",")
+		if name != "" && name != "-" {
+			keys[name] = true
+		}
+	}
+	return keys
+}
+
+// warnUnknownTopLevelKeys logs every top-level config.yaml key that no
+// Config field consumes, so a misspelled section (e.g. "profile:") does
+// not disappear silently. Unknown keys stay non-fatal for compatibility.
+func warnUnknownTopLevelKeys(raw map[string]any, configPath string) {
+	known := configTopLevelKeys()
+	var unknown []string
+	for k := range raw {
+		if !known[k] {
+			unknown = append(unknown, k)
+		}
+	}
+	sort.Strings(unknown)
+	for _, k := range unknown {
+		log.Printf("WARNING: unknown top-level key %q in %s is ignored", k, configPath)
+	}
 }
 
 // applyWorkdirDefaults fills in paths that weren't set in the config

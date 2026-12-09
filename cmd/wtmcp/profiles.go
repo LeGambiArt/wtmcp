@@ -74,6 +74,13 @@ func profileTransportOptions(cfg *config.Config, resolver *profile.Resolver, pro
 		if profileFlag != "" {
 			log.Printf("WARNING: --profile %q ignored: no profiles configured", profileFlag)
 		}
+		if cfg.Server.Transport == config.TransportStreamableHTTP {
+			// Network clients with no profiles is a legitimate setup, but
+			// it is also what a misconfigured profiles section looks like,
+			// so say so instead of exposing every tool silently.
+			log.Printf("WARNING: %s transport started with no profiles configured; "+
+				"every client can see and call every tool", config.TransportStreamableHTTP)
+		}
 		return nil, nil
 	}
 
