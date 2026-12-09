@@ -161,6 +161,25 @@ func validateDefinition(name, src string, def config.ProfileDefinition) []config
 		}
 	})
 
+	// Warning: the profile can reach a state-changing management tool.
+	// These tools have no owning plugin, so only "*" rules match them, and
+	// a broad pattern such as "plugin_.*" grants them as easily as ".*".
+	if f, err := compileFilter(name, def); err == nil {
+		for _, tool := range mutatingManagementTools {
+			if f.IsAllowed("", tool) {
+				errs = append(errs, config.ProfileLoadError{
+					File: src,
+					Message: fmt.Sprintf(
+						"profile %q allows the state-changing management tool %q; "+
+							"management tools belong to no plugin, so only \"*\" rules apply "+
+							"(deny it under \"*\" if unintended)",
+						name, tool),
+					Fatal: false,
+				})
+			}
+		}
+	}
+
 	// Warning: wildcard allow grants unrestricted access.
 	for _, pat := range def.Allow["*"] {
 		if pat == ".*" {

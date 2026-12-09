@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -229,5 +230,53 @@ func TestValidateTransport(t *testing.T) {
 				t.Fatalf("fatal = %v, want %v (problems: %v)", got, tc.wantFatal, problems)
 			}
 		})
+	}
+}
+
+// TestValidateWarnMutatingManagementTool verifies that a profile reaching
+// plugin_reload is reported. Management tools have no owning plugin, so
+// only "*" rules match them, and a plugin-scoped deny never blocks them.
+func TestValidateWarnMutatingManagementTool(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		def      config.ProfileDefinition
+		wantWarn bool
+	}{
+		{"introspection pattern", config.ProfileDefinition{
+			Allow: map[string][]string{"*": {"plugin_.*"}},
+		}, true},
+		{"plugin-scoped deny does not apply", config.ProfileDefinition{
+			Allow: map[string][]string{"*": {".*"}},
+			Deny:  map[string][]string{"server": {"plugin_reload"}},
+		}, true},
+		{"wildcard deny blocks it", config.ProfileDefinition{
+			Allow: map[string][]string{"*": {".*"}},
+			Deny:  map[string][]string{"*": {"plugin_reload"}},
+		}, false},
+		{"plugin-scoped allow cannot reach it", config.ProfileDefinition{
+			Allow: map[string][]string{"gitlab": {".*"}},
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loaded := &config.ProfileLoadResult{
+				Definitions: map[string]config.ProfileDefinition{"p": tc.def},
+				DefSource:   map[string]string{"p": "p.yaml"},
+			}
+			e, ok := findProblem(Validate(loaded, "p"), `management tool "plugin_reload"`)
+			if ok != tc.wantWarn {
+				t.Fatalf("warning present = %v, want %v", ok, tc.wantWarn)
+			}
+			if ok && e.Fatal {
+				t.Fatalf("management-tool warning must be non-fatal: %v", e)
+			}
+		})
+	}
+}
+
+func TestManagementTools(t *testing.T) {
+	got := ManagementTools()
+	want := []string{"plugin_list", "plugin_reload", "tool_search", "tool_stats"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ManagementTools() = %v, want %v", got, want)
 	}
 }
