@@ -367,7 +367,8 @@ func run(forceStdio bool) error {
 	// profiles are active, so the index must know before New registers
 	// the tool. Transport-dependent validation (client_auth) happens
 	// later, after CLI flag overrides, via profileTransportOptions.
-	resolver, err := setupProfiles(cfg, wd)
+	// Discovery has finished, so plugin references can be checked too.
+	resolver, err := setupProfiles(cfg, wd, mgr)
 	if err != nil {
 		return err
 	}

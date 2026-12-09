@@ -149,7 +149,8 @@ type PluginLister interface {
 // ValidatePluginRefs checks that every plugin key in every profile's
 // allow/deny map ("*" excepted) matches a discovered plugin name. Any
 // mismatch is reported as a warning (server still starts). Requires
-// plugin discovery, so it is only run when --with-plugins is passed.
+// plugin discovery: the server runs it at startup after Discover, and
+// 'wtmcpctl profile check' runs it when --with-plugins is passed.
 func ValidatePluginRefs(loaded *config.ProfileLoadResult, mgr PluginLister) []config.ProfileLoadError {
 	if loaded == nil || mgr == nil {
 		return nil

@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/LeGambiArt/wtmcp/internal/config"
+	"github.com/LeGambiArt/wtmcp/internal/plugin"
 	"github.com/LeGambiArt/wtmcp/internal/profile"
 )
 
@@ -13,7 +17,7 @@ func TestSetupProfilesDirectorySelection(t *testing.T) {
 	workdir := t.TempDir()
 
 	t.Run("missing default directory remains optional", func(t *testing.T) {
-		resolver, err := setupProfiles(&config.Config{}, workdir)
+		resolver, err := setupProfiles(&config.Config{}, workdir, nil)
 		if err != nil || resolver == nil || resolver.Configured() {
 			t.Fatalf("default directory: resolver=%v, err=%v", resolver, err)
 		}
@@ -33,7 +37,7 @@ func TestSetupProfilesDirectorySelection(t *testing.T) {
 			}
 			cfg := &config.Config{}
 			cfg.Profiles.Dir = tc.dir
-			if resolver, err := setupProfiles(cfg, workdir); err == nil {
+			if resolver, err := setupProfiles(cfg, workdir, nil); err == nil {
 				t.Fatalf("expected startup error, got resolver=%v", resolver)
 			}
 		})
@@ -46,11 +50,51 @@ func TestSetupProfilesDirectorySelection(t *testing.T) {
 		}
 		cfg := &config.Config{}
 		cfg.Profiles.Dir = dir
-		resolver, err := setupProfiles(cfg, workdir)
+		resolver, err := setupProfiles(cfg, workdir, nil)
 		if err != nil || resolver == nil || !resolver.Configured() {
 			t.Fatalf("explicit directory: resolver=%v, err=%v", resolver, err)
 		}
 	})
+}
+
+// fakePlugins satisfies profile.PluginLister for setupProfiles tests.
+type fakePlugins []string
+
+func (f fakePlugins) Manifests() map[string]*plugin.Manifest {
+	m := make(map[string]*plugin.Manifest, len(f))
+	for _, name := range f {
+		m[name] = &plugin.Manifest{Name: name}
+	}
+	return m
+}
+
+// TestSetupProfilesWarnsOnUnknownPluginRef verifies that startup checks
+// plugin keys against discovered plugins. A misspelled deny key never
+// matches, so without the warning the deny would silently do nothing.
+func TestSetupProfilesWarnsOnUnknownPluginRef(t *testing.T) {
+	dir := t.TempDir()
+	body := "definitions:\n" +
+		"  agent:\n" +
+		"    allow:\n      '*': ['.*']\n" +
+		"    deny:\n      gitlba: ['.*_delete_.*']\n"
+	if err := os.WriteFile(filepath.Join(dir, "agent.yaml"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.Profiles.Dir = dir
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	if _, err := setupProfiles(cfg, t.TempDir(), fakePlugins{"gitlab", "jira"}); err != nil {
+		t.Fatalf("unknown plugin refs must not abort startup: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, `deny references unknown plugin "gitlba"`) ||
+		!strings.Contains(out, `did you mean "gitlab"?`) {
+		t.Fatalf("expected unknown-plugin warning with suggestion, got log:\n%s", out)
+	}
 }
 
 // newTestResolver builds a resolver with two profiles ("read-only" and
