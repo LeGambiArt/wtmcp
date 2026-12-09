@@ -283,6 +283,61 @@ func TestDefaultConfig(t *testing.T) {
 	}
 }
 
+// TestLoadConfigProfilesSectionStrict verifies that unknown fields in the
+// profiles section are rejected: a misspelled "dir" would otherwise leave
+// profiles.dir empty and silently disable profile filtering.
+func TestLoadConfigProfilesSectionStrict(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		yaml    string
+		wantErr bool
+	}{
+		{"valid section", "profiles:\n  dir: /etc/wtmcp/profiles.d\n  default: reader\n", false},
+		{"empty section", "profiles:\n", false},
+		{"misspelled dir", "profiles:\n  dri: /etc/wtmcp/profiles.d\n", true},
+		{"unknown field", "profiles:\n  fallback: reader\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfgFile := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(cfgFile, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(cfgFile, dir)
+			if tc.wantErr && err == nil {
+				t.Fatal("expected error for unknown profiles field")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+		})
+	}
+}
+
+// TestLoadConfigWarnsUnknownTopLevelKey verifies that a misspelled section
+// name such as "profile:" is reported rather than silently ignored.
+func TestLoadConfigWarnsUnknownTopLevelKey(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("profile:\n  dir: /x\nread_only: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	if _, err := Load(cfgFile, dir); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, `unknown top-level key "profile"`) {
+		t.Errorf("expected warning for unknown key, got log:\n%s", out)
+	}
+	if strings.Contains(out, `"read_only"`) {
+		t.Errorf("known key must not be reported, got log:\n%s", out)
+	}
+}
+
 func TestLoadConfigPerDomainMerge(t *testing.T) {
 	dir := t.TempDir()
 	cfgFile := filepath.Join(dir, "config.yaml")
