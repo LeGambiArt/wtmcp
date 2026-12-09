@@ -306,7 +306,9 @@ full command reference.
 ```bash
 # Validate profiles.d/ — reports every error and warning at once.
 # Exit code 0 = valid, 1 = fatal errors. Add --with-plugins to also
-# check that allow/deny plugin names match discovered plugins.
+# check that allow/deny plugin names match discovered plugins (the
+# server always runs this check at startup and logs mismatches as
+# warnings — a misspelled deny key would otherwise silently not apply).
 wtmcpctl profile check
 wtmcpctl profile check --with-plugins
 

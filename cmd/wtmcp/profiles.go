@@ -15,7 +15,12 @@ import (
 // Fatal validation errors abort startup (the same way an invalid
 // config.yaml does); warnings are logged. When no profiles.d directory
 // exists, the returned resolver is unconfigured and filtering is inert.
-func setupProfiles(cfg *config.Config, workdir string) (*profile.Resolver, error) {
+//
+// plugins, when non-nil, is used to check that every plugin key in the
+// profiles names a discovered plugin. A misspelled key is only a warning
+// (the plugin may simply not be installed), but it must be visible: a
+// misspelled deny key never matches, so the deny silently has no effect.
+func setupProfiles(cfg *config.Config, workdir string, plugins profile.PluginLister) (*profile.Resolver, error) {
 	profilesDir := config.ResolveProfilesDir(cfg, workdir)
 
 	load := config.LoadProfiles
@@ -28,6 +33,9 @@ func setupProfiles(cfg *config.Config, workdir string) (*profile.Resolver, error
 	}
 
 	problems := profile.Validate(loaded, cfg.Profiles.Default)
+	if plugins != nil {
+		problems = append(problems, profile.ValidatePluginRefs(loaded, plugins)...)
+	}
 	var fatal bool
 	for _, p := range problems {
 		prefix := "WARNING"
