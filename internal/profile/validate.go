@@ -87,6 +87,43 @@ func Validate(loaded *config.ProfileLoadResult, defaultProfile string) []config.
 	return errs
 }
 
+// hasProfiles reports whether any profile definition or rule was loaded,
+// i.e. whether a resolver built from loaded would filter tools.
+func hasProfiles(loaded *config.ProfileLoadResult) bool {
+	return loaded != nil && (len(loaded.Definitions) > 0 || len(loaded.Rules) > 0)
+}
+
+// CheckTransport returns an error when profiles cannot be enforced on the
+// configured transport. Profiles identify network agents by their verified
+// client certificate, so streamable-http requires server.tls.client_auth:
+// require; anything weaker would let a client connect without a
+// certificate and fall through to the default profile. The caller decides
+// whether profiles are configured; stdio needs no check.
+func CheckTransport(server config.ServerConfig) error {
+	if server.Transport != config.TransportStreamableHTTP {
+		return nil
+	}
+	if server.TLS == nil || server.TLS.ClientAuth != config.ClientAuthRequire {
+		return fmt.Errorf(
+			"profiles are configured with the %s transport, so server.tls.client_auth must be %q",
+			config.TransportStreamableHTTP, config.ClientAuthRequire)
+	}
+	return nil
+}
+
+// ValidateTransport reports CheckTransport's result as a fatal problem
+// when loaded contains profiles, so offline validation ('wtmcpctl profile
+// check') rejects the same configurations the server refuses to start.
+func ValidateTransport(loaded *config.ProfileLoadResult, server config.ServerConfig) []config.ProfileLoadError {
+	if !hasProfiles(loaded) {
+		return nil
+	}
+	if err := CheckTransport(server); err != nil {
+		return []config.ProfileLoadError{{Message: err.Error(), Fatal: true}}
+	}
+	return nil
+}
+
 // forEachAllowDeny invokes fn for every plugin entry (sorted within each
 // map) of the definition's allow then deny maps, labeling which map the
 // entry came from. It centralizes the allow/deny + sorted-plugin walk

@@ -83,6 +83,9 @@ func runProfileCheck(cmd *cobra.Command, _ []string) error {
 	profilesDir := config.ResolveProfilesDir(cfg, workdir)
 
 	problems := profile.Validate(loaded, cfg.Profiles.Default)
+	// Same transport precondition the server enforces at startup. Only
+	// config.yaml is visible here, not 'wtmcp serve' flag overrides.
+	problems = append(problems, profile.ValidateTransport(loaded, cfg.Server)...)
 
 	if withPlugins, _ := cmd.Flags().GetBool("with-plugins"); withPlugins {
 		result, derr := getDiscoveryResult()

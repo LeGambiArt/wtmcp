@@ -197,3 +197,37 @@ func TestValidatePluginRefs(t *testing.T) {
 		t.Errorf("known plugin should not be flagged")
 	}
 }
+
+// TestValidateTransport verifies that offline validation rejects the same
+// transport configurations the server refuses to start with: profiles on
+// streamable-http need client_auth: require.
+func TestValidateTransport(t *testing.T) {
+	withProfiles := &config.ProfileLoadResult{
+		Definitions: map[string]config.ProfileDefinition{
+			"p": {Allow: map[string][]string{"*": {"x_.*"}}},
+		},
+	}
+	httpWith := func(tls *config.ServerTLSConfig) config.ServerConfig {
+		return config.ServerConfig{Transport: config.TransportStreamableHTTP, TLS: tls}
+	}
+	for _, tc := range []struct {
+		name      string
+		loaded    *config.ProfileLoadResult
+		server    config.ServerConfig
+		wantFatal bool
+	}{
+		{"http without TLS", withProfiles, httpWith(nil), true},
+		{"http client_auth none", withProfiles, httpWith(&config.ServerTLSConfig{ClientAuth: config.ClientAuthNone}), true},
+		{"http client_auth request", withProfiles, httpWith(&config.ServerTLSConfig{ClientAuth: config.ClientAuthRequest}), true},
+		{"http client_auth require", withProfiles, httpWith(&config.ServerTLSConfig{ClientAuth: config.ClientAuthRequire}), false},
+		{"stdio", withProfiles, config.ServerConfig{Transport: config.TransportStdio}, false},
+		{"http without profiles", &config.ProfileLoadResult{}, httpWith(nil), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			problems := ValidateTransport(tc.loaded, tc.server)
+			if got := config.HasFatal(problems); got != tc.wantFatal {
+				t.Fatalf("fatal = %v, want %v (problems: %v)", got, tc.wantFatal, problems)
+			}
+		})
+	}
+}
