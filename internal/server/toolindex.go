@@ -269,6 +269,13 @@ func buildEntries(mgr *plugin.Manager, readOnly bool) []ToolEntry {
 		}
 
 		for _, tool := range manifest.Tools {
+			// Reserved management names are never registered for a plugin
+			// (see registerPluginTools), so they must not be indexed either:
+			// profiles exempt these names, and tool_search would otherwise
+			// reveal the plugin's definition to every connection.
+			if excludedTools[tool.Name] {
+				continue
+			}
 			if readOnly && !tool.IsReadOnly() {
 				continue
 			}
