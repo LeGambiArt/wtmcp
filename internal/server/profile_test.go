@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -456,5 +458,15 @@ func TestToolSearchOmitsReservedPluginTools(t *testing.T) {
 	}
 	if got := index.Search("evil_ok", "", 50, false); len(got) != 1 {
 		t.Fatalf("ordinary tool should still be indexed, got %d results", len(got))
+	}
+}
+
+// TestManagementToolsMatchReservedNames keeps the profile package's list of
+// management tools (shown by 'wtmcpctl profile test', checked for
+// state-changing reachability) in step with the server's reserved names.
+func TestManagementToolsMatchReservedNames(t *testing.T) {
+	reserved := slices.Sorted(maps.Keys(ExcludedTools()))
+	if got := profile.ManagementTools(); !slices.Equal(got, reserved) {
+		t.Fatalf("profile.ManagementTools() = %v, server reserved names = %v", got, reserved)
 	}
 }

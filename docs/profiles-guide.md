@@ -199,7 +199,24 @@ Tool patterns are compiled as **anchored** regexps (`^...$`), so
 `tool_stats`, and `tool_search` are **always visible and callable**,
 regardless of profile — they are needed for basic MCP discovery and
 cannot change state. Everything else is gated, including the mutating
-`plugin_reload` (a restricted profile simply does not list it).
+`plugin_reload`.
+
+**Management tools belong to no plugin.** Plugin keys in `allow`/`deny`
+match the plugin that registered a tool. The server's own management tools
+(`plugin_list`, `tool_stats`, `tool_search`, `plugin_reload`) have no
+owning plugin, so **only rules under the `"*"` key can match them** — a
+plugin-scoped entry such as `deny: {server: [plugin_reload]}` never
+applies. In practice:
+
+- A profile with only plugin-scoped `allow` keys can never reach
+  `plugin_reload`.
+- Any `"*"` allow pattern that matches `plugin_reload` grants it — not
+  only `.*`, but also introspection-style patterns like `plugin_.*`.
+  Block it explicitly with `deny: {"*": ["plugin_reload"]}`.
+
+`wtmcpctl profile check` warns when a profile can reach `plugin_reload`,
+and `wtmcpctl profile test` lists each management tool as allowed or
+denied for the resolved profile.
 
 > `tool_search` is exempt as a *tool*, but its *results* are still
 > filtered by the profile — an agent never discovers a tool it cannot

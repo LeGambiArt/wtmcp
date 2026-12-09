@@ -510,9 +510,17 @@ introspection* tools are exempt from filtering and always visible:
 basic MCP discovery and cannot leak state-changing capability.
 
 `plugin_reload` is a **mutating control tool and is NOT exempt** — it
-is subject to the profile like any other tool. A restricted profile
-that should not reload plugins simply does not list it. (`tool_search`
-is exempt as a tool, but its *results* are still filtered — see §5.)
+is subject to the profile like any other tool. (`tool_search` is exempt
+as a tool, but its *results* are still filtered — see §5.)
+
+Management tools are registered by the server, not by a plugin, so their
+owner in `ToolOwnerMap` is the empty string. A plugin key in `allow` or
+`deny` matches only the owning plugin's name, so management tools are
+matched **only by `"*"` rules**: a plugin-scoped deny of `plugin_reload`
+has no effect, and any `"*"` allow pattern that matches it (e.g.
+`plugin_.*`) grants it. Validation warns when a profile can reach
+`plugin_reload`, and `wtmcpctl profile test` lists management tools with
+their verdict.
 
 #### Default Behavior and Fail-Closed
 

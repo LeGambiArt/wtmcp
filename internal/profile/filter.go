@@ -2,7 +2,9 @@ package profile
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 
 	"github.com/LeGambiArt/wtmcp/internal/config"
 )
@@ -17,6 +19,21 @@ var exemptTools = map[string]bool{
 	"plugin_list": true,
 	"tool_stats":  true,
 	"tool_search": true,
+}
+
+// mutatingManagementTools are the server's state-changing control tools.
+// Like all management tools they belong to no plugin (their owner is the
+// empty string), so only rules under the "*" plugin key can match them;
+// a plugin-scoped allow or deny never applies to them.
+var mutatingManagementTools = []string{"plugin_reload"}
+
+// ManagementTools returns the names of the server's built-in management
+// tools (exempt introspection tools and gated control tools), sorted.
+func ManagementTools() []string {
+	names := slices.Collect(maps.Keys(exemptTools))
+	names = append(names, mutatingManagementTools...)
+	slices.Sort(names)
+	return names
 }
 
 // isExemptTool reports whether a tool is always allowed.

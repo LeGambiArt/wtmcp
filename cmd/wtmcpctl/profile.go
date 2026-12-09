@@ -331,6 +331,18 @@ func printAllowedDenied(filter *profile.Filter, manifests map[string]*plugin.Man
 	for _, t := range denied {
 		fmt.Printf("  %s\n", t)
 	}
+
+	// Management tools belong to no plugin (empty owner), so only "*"
+	// rules can match them. Show them so a broad "*" allow that reaches
+	// plugin_reload is visible.
+	fmt.Println("\nmanagement tools (matched only by \"*\" rules):")
+	for _, t := range profile.ManagementTools() {
+		verdict := "denied"
+		if filter.IsAllowed("", t) {
+			verdict = "allowed"
+		}
+		fmt.Printf("  %-14s %s\n", t, verdict)
+	}
 }
 
 // --- small formatting helpers ---
