@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -58,15 +59,39 @@ type Manager struct {
 	envDir         string
 	envLoadOpts    config.EnvLoadOptions
 	vaultPassword  func(vaultID string) ([]byte, error)
-	secureTracker  *securefile.Tracker
-	authReg        *auth.Registry
-	proxy          *proxy.Proxy
-	cache          cache.Store
-	cfg            *config.Config
-	sbMgr          *sandbox.Manager
-	svcHandler     *serviceHandlerImpl
-	loadDone       chan struct{} // closed when LoadAll completes
-	pending        [][]string    // prepared plugin levels awaiting Start
+	// onStarted is the server's cold-start completion hook, set via
+	// OnPluginStarted before the first dispatch; see notifyPluginStarted.
+	onStarted func(name string, h *Handle)
+	// vaultEnvFiles holds the value of WTMCP_VAULT_PASSWORD_FILE (a
+	// file path), snapshotted at construction: the resolver consumes
+	// and unsets it on first read, so at sanitize time it is gone
+	// from the environment. sanitizeReason redacts it from
+	// LLM-visible reasons. Per-ID vars (WTMCP_VAULT_PASSWORD_<ID>)
+	// carry the password itself, never a path, and are deliberately
+	// NOT collected: a password used as a redaction needle would be
+	// disclosed by where the marker lands, and would break the
+	// "vault password" mask when it is a substring of it.
+	vaultEnvFiles []string
+	secureTracker *securefile.Tracker
+	authReg       *auth.Registry
+
+	// Lazy-start state (cold plugins). Cold starts run under
+	// coldCtx — manager-owned, cancelled by ShutdownAll — so a
+	// caller giving up mid-unlock never poisons the start.
+	coldMu       sync.Mutex
+	coldInflight map[string]*coldFlight
+	envFlightMu  sync.Mutex
+	envInflight  map[string]*envFlight
+	shuttingDown bool
+	coldCtx      context.Context
+	coldCancel   context.CancelFunc
+	proxy        *proxy.Proxy
+	cache        cache.Store
+	cfg          *config.Config
+	sbMgr        *sandbox.Manager
+	svcHandler   *serviceHandlerImpl
+	loadDone     chan struct{} // closed when LoadAll completes
+	pending      [][]string    // prepared plugin levels awaiting Start
 
 	// credentialService, if non-nil, resolves credentials from
 	// keyring/env.d/envvar with migration-awareness. Initialized
@@ -130,6 +155,7 @@ func NewManager(authReg *auth.Registry, p *proxy.Proxy, c cache.Store, cfg *conf
 		envDir:         envDir,
 		envLoadOpts:    envLoadOpts,
 		vaultPassword:  envLoadOpts.VaultPassword,
+		vaultEnvFiles:  vaultPasswordEnvFiles(),
 		secureTracker:  securefile.NewTracker(),
 		authReg:        authReg,
 		proxy:          p,
@@ -137,7 +163,10 @@ func NewManager(authReg *auth.Registry, p *proxy.Proxy, c cache.Store, cfg *conf
 		cfg:            cfg,
 		svcHandler:     &serviceHandlerImpl{proxy: p, cache: c},
 		loadDone:       make(chan struct{}),
+		coldInflight:   make(map[string]*coldFlight),
+		envInflight:    make(map[string]*envFlight),
 	}
+	m.coldCtx, m.coldCancel = context.WithCancel(context.Background())
 
 	if len(opts) > 0 {
 		m.credentialService = opts[0].CredentialService
@@ -293,13 +322,43 @@ func (m *Manager) LoadAll(ctx context.Context) error {
 	}
 
 	// Pass 1: load auth-providing plugins fully (fast, typically 0-1).
+	// With lazy start they stay eager (domain routing and auth
+	// bindings are needed up front), including their credential
+	// group decryption — an unlock at startup for auth providers is
+	// the documented trade-off.
+	lazy := m.lazy()
 	for _, name := range sorted {
 		manifest := m.manifests[name]
 		if manifest.ProvidesAuth() {
+			if manifest.CredentialGroup != "" {
+				if lazy {
+					if err := m.ensureEnvGroup(manifest.CredentialGroup); err != nil {
+						log.Printf("failed to load env for auth provider %s: %v", name, err)
+						m.disablePlugin(name, err.Error())
+						continue
+					}
+				} else if !m.authEnvFailClosed(name, manifest) {
+					// Fail-closed parity with the lazy branch: an
+					// auth provider whose credential group failed to
+					// decrypt must be disabled with the reason, not
+					// started credential-less — its auth bindings
+					// would silently fail at use time.
+					continue
+				}
+			}
 			if err := m.Load(ctx, name); err != nil {
 				log.Printf("failed to load auth provider %s: %v", name, err)
 			}
 		}
+	}
+
+	// Lazy start: everything else stays cold — manifest only, no
+	// handle, no decrypted env, no process. First tool call starts
+	// the plugin (see StartCold). Dependency cycles were already
+	// disabled by the topological sort above.
+	if lazy {
+		m.logColdSummary()
+		return nil
 	}
 
 	// Pass 2: filter disabled plugins, prepare remaining.
@@ -488,6 +547,13 @@ func (m *Manager) Load(ctx context.Context, name string) error {
 	if handle.manifest.Execution == "persistent" {
 		if err := handle.Start(ctx); err != nil {
 			m.proxy.UnregisterPlugin(name)
+			if m.isShuttingDown() {
+				// The start context was cancelled by ShutdownAll
+				// mid-init; the failure is a shutdown artifact, not a
+				// plugin defect. Undo the registrations and abort.
+				m.abortLoad(name, handle)
+				return ErrShuttingDown
+			}
 			return err
 		}
 	}
@@ -503,12 +569,46 @@ func (m *Manager) Load(ctx context.Context, name string) error {
 		return err
 	}
 
+	// The check and the insert are one critical section: ShutdownAll
+	// sets the flag and snapshots handles under the same mutex, so a
+	// Load either completes before the snapshot (and is stopped by
+	// it) or aborts here — never a live handle inserted after the
+	// snapshot left it orphaned.
 	m.handlesMu.Lock()
+	if m.shuttingDown {
+		m.handlesMu.Unlock()
+		m.abortLoad(name, handle)
+		return ErrShuttingDown
+	}
 	m.handles[name] = handle
 	m.handlesMu.Unlock()
 	log.Printf("loaded plugin %s (v%s, %s, %s)", name,
 		handle.manifest.Version, handle.manifest.Execution, time.Since(start).Round(time.Millisecond))
 	return nil
+}
+
+// isShuttingDown reports whether ShutdownAll has begun.
+func (m *Manager) isShuttingDown() bool {
+	m.handlesMu.RLock()
+	defer m.handlesMu.RUnlock()
+	return m.shuttingDown
+}
+
+// abortLoad undoes a Load that raced ShutdownAll: unregisters
+// proxy state, file I/O directories, and securefiles, and stops the
+// process if one was started. Mirrors disablePlugin's cleanup minus
+// the disable entry — shutdown is a process-lifecycle event, not a
+// plugin defect. Caller must NOT hold handlesMu.
+func (m *Manager) abortLoad(name string, handle *Handle) {
+	m.svcHandler.unregisterPluginDirs(name)
+	if m.proxy != nil {
+		m.proxy.UnregisterPlugin(name)
+	}
+	m.secureTracker.ClosePlugin(name)
+	// A fresh context: the start context is already cancelled, and
+	// Stop's graceful-shutdown window should not be skipped. If the
+	// process ignores it, Stop force-kills after shutdownTimeout.
+	_ = handle.Stop(context.Background()) //nolint:errcheck // best-effort cleanup at shutdown
 }
 
 const maxDynamicDomains = 10
@@ -929,6 +1029,18 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
 
+	// A cold plugin stays cold: no process to restart, no env to
+	// re-read. This also keeps `reload all` (and an LLM calling
+	// plugin_reload) from force-triggering the vault unlock
+	// ceremony out of context.
+	m.handlesMu.RLock()
+	cold := m.isColdLocked(name)
+	m.handlesMu.RUnlock()
+	if cold {
+		log.Printf("[%s] reload skipped: plugin is cold (lazy start)", name)
+		return nil
+	}
+
 	// Lock the current handle to wait for in-flight tool calls.
 	// Must be inside reloadMu to always see the current handle.
 	m.handlesMu.Lock()
@@ -966,10 +1078,30 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 	}
 	m.secureTracker.ClosePlugin(name)
 	if err := m.Load(ctx, name); err != nil {
+		if errors.Is(err, ErrShuttingDown) {
+			// Shutdown raced the reload; not a plugin defect.
+			return err
+		}
 		m.disablePlugin(name, err.Error())
 		return err
 	}
 	return nil
+}
+
+// authEnvFailClosed disables an auth provider whose credential
+// group failed at eager startup (directory error or group decrypt
+// failure) and reports whether loading may continue. Eager parity
+// with the lazy branch's ensureEnvGroup failure handling.
+func (m *Manager) authEnvFailClosed(name string, manifest *Manifest) bool {
+	if m.envDirError != "" {
+		m.disablePlugin(name, "[env.d directory] "+m.envDirError)
+		return false
+	}
+	if errMsg, ok := m.envErrors[manifest.CredentialGroup]; ok {
+		m.disablePlugin(name, errMsg)
+		return false
+	}
+	return true
 }
 
 // reloadReadState reads the credential group and env state for a
@@ -1028,12 +1160,19 @@ func (m *Manager) reloadIsLoaded(name string) bool {
 
 // ShutdownAll stops all loaded plugins.
 func (m *Manager) ShutdownAll(ctx context.Context) {
-	m.handlesMu.RLock()
+	// Flag shutdown before snapshotting so an in-flight cold start
+	// aborts: Load re-checks the flag in the same critical section as
+	// its handle insert (coldCtx only aborts pending init handshakes
+	// — the exec itself is not context-bound), so no live handle is
+	// inserted after the snapshot leaves it orphaned.
+	m.handlesMu.Lock()
+	m.shuttingDown = true
 	snapshot := make(map[string]*Handle, len(m.handles))
 	for name, handle := range m.handles {
 		snapshot[name] = handle
 	}
-	m.handlesMu.RUnlock()
+	m.handlesMu.Unlock()
+	m.coldCancel()
 
 	for name, handle := range snapshot {
 		if err := handle.Stop(ctx); err != nil {
@@ -1130,6 +1269,15 @@ func (m *Manager) disablePlugin(name, reason string) {
 	log.Printf("plugin %s disabled: %s", name, reason)
 }
 
+// SanitizeError redacts filesystem layout and broker details from
+// an error string, the same way disable reasons are sanitized, for
+// LLM-visible output. Used for cold-start failures that did not
+// disable the plugin (e.g. dependency chains), where no sanitized
+// disable reason exists.
+func (m *Manager) SanitizeError(msg string) string {
+	return m.sanitizeReason(msg)
+}
+
 // sanitizeReason strips the workdir and envDir prefixes from paths
 // in error messages to avoid leaking the full filesystem layout
 // (including username) in [DISABLED] stubs visible to the LLM.
@@ -1144,6 +1292,12 @@ func (m *Manager) sanitizeReason(reason string) string {
 	if m.cfg != nil && m.cfg.Secrets.VaultPasswordFile != "" {
 		reason = strings.ReplaceAll(reason, m.cfg.Secrets.VaultPasswordFile, "<vault-password-file>")
 	}
+	// Env-var password file paths never appear in cfg: the resolver
+	// reads WTMCP_VAULT_PASSWORD_FILE (and per-ID variants) and
+	// unsets them, so they were snapshotted at construction.
+	for _, path := range m.vaultEnvFiles {
+		reason = strings.ReplaceAll(reason, path, "<vault-password-file>")
+	}
 	if m.cfg == nil {
 		return reason
 	}
@@ -1154,6 +1308,30 @@ func (m *Manager) sanitizeReason(reason string) string {
 	for _, path := range m.cfg.Secrets.VaultIDs {
 		if path != "" {
 			reason = strings.ReplaceAll(reason, path, "<vault-password-file>")
+		}
+	}
+	// The command source's errors embed the tilde-expanded argv and
+	// a broker stderr tail; both would leak the filesystem layout
+	// (including the username) into LLM-visible disable reasons.
+	// Redact every expanded argv element to its basename and drop
+	// the stderr tail — full detail stays in the server log.
+	if len(m.cfg.Secrets.VaultPasswordCommand) > 0 {
+		home, _ := os.UserHomeDir() //nolint:errcheck // redaction is best-effort
+		for _, arg := range m.cfg.Secrets.VaultPasswordCommand {
+			expanded := arg
+			if home != "" {
+				if arg == "~" {
+					expanded = home
+				} else if strings.HasPrefix(arg, "~/") {
+					expanded = filepath.Join(home, strings.TrimPrefix(arg, "~/"))
+				}
+			}
+			if expanded != "" {
+				reason = strings.ReplaceAll(reason, expanded, filepath.Base(expanded))
+			}
+		}
+		if i := strings.Index(reason, "; stderr: "); i >= 0 {
+			reason = reason[:i]
 		}
 	}
 	return reason
@@ -2154,4 +2332,21 @@ func (m *Manager) CredentialService() *credentials.Service {
 // the keyring is unavailable.
 func (m *Manager) TokenEncryption() *credentials.TokenEncryption {
 	return m.tokenEncryption
+}
+
+// vaultPasswordEnvFiles snapshots the value of the env var that
+// carries a vault password file path: WTMCP_VAULT_PASSWORD_FILE.
+// Captured at manager construction, before the first resolve
+// consumes and unsets it, so sanitizeReason can redact the path
+// from LLM-visible reasons. Per-ID vars
+// (WTMCP_VAULT_PASSWORD_<ID>) hold the password itself, not a
+// path, and must never be collected: using a password as a
+// redaction needle would disclose it through the marker's
+// position and could destroy the vault-failure mask substring.
+func vaultPasswordEnvFiles() []string {
+	var paths []string
+	if val := os.Getenv("WTMCP_VAULT_PASSWORD_FILE"); val != "" {
+		paths = append(paths, val)
+	}
+	return paths
 }

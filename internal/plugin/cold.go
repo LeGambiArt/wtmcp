@@ -1,0 +1,425 @@
+package plugin
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"runtime/debug"
+
+	"github.com/LeGambiArt/wtmcp/internal/config"
+)
+
+// ErrShuttingDown is returned by StartCold (and Load) when the
+// operation races ShutdownAll. The start did not fail — the manager
+// is going away — so callers must not report it as a plugin defect.
+var ErrShuttingDown = fmt.Errorf("plugin manager is shutting down")
+
+// ErrColdStartAbandoned marks a StartCold result where the caller
+// gave up while the start continued in the background; the plugin
+// may come up moments later, so callers must not report it as a
+// failure.
+var ErrColdStartAbandoned = fmt.Errorf("cold start abandoned by caller")
+
+// envFlight deduplicates concurrent ensureEnvGroup loads for the
+// same credential group.
+type envFlight struct {
+	done chan struct{}
+}
+
+// coldFlight deduplicates concurrent StartCold calls for the same
+// plugin: concurrent first callers join the leader's start.
+type coldFlight struct {
+	done chan struct{}
+	err  error
+}
+
+// lazy reports whether lazy plugin start is enabled.
+func (m *Manager) lazy() bool {
+	return m.cfg != nil && m.cfg.Plugins.LazyStart
+}
+
+// isColdLocked reports whether the plugin is cold: discovered, not
+// disabled, no handle. With lazy start, cold plugins have neither a
+// process nor decrypted credentials. Must be called with
+// m.handlesMu held.
+func (m *Manager) isColdLocked(name string) bool {
+	if !m.lazy() {
+		return false
+	}
+	if _, ok := m.disabled[name]; ok {
+		return false
+	}
+	if m.handles[name] != nil {
+		return false
+	}
+	_, ok := m.manifests[name]
+	return ok
+}
+
+// IsCold reports whether the plugin is cold under lazy start
+// (discovered but not started). Read-only.
+func (m *Manager) IsCold(name string) bool {
+	m.handlesMu.RLock()
+	defer m.handlesMu.RUnlock()
+	return m.isColdLocked(name)
+}
+
+// ColdPlugins returns the sorted names of all cold plugins.
+func (m *Manager) ColdPlugins() []string {
+	m.handlesMu.RLock()
+	defer m.handlesMu.RUnlock()
+	var names []string
+	for name := range m.manifests {
+		if m.isColdLocked(name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// ensureEnvGroup loads a single credential group's env.d file on
+// first use. Per-group single-flight; the file read (and any vault
+// decryption behind it) happens outside handlesMu so a hardware
+// token wait never blocks unrelated plugin operations. Mirrors
+// eager LoadEnvGroups semantics: a missing file is an empty group
+// (env.d files are optional overrides), a decryption error is
+// recorded in envErrors so sibling plugins of the same group fail
+// fast and stay consistent with eager-mode behavior.
+func (m *Manager) ensureEnvGroup(group string) error {
+	if group == "" || m.envDir == "" {
+		return nil
+	}
+
+	m.handlesMu.RLock()
+	_, loaded := m.envGroups[group]
+	errMsg, failed := m.envErrors[group]
+	m.handlesMu.RUnlock()
+	if loaded {
+		return nil
+	}
+	if failed {
+		return fmt.Errorf("%s", errMsg)
+	}
+
+	m.envFlightMu.Lock()
+	if call, ok := m.envInflight[group]; ok {
+		m.envFlightMu.Unlock()
+		<-call.done
+		m.handlesMu.RLock()
+		_, loaded = m.envGroups[group]
+		errMsg, failed = m.envErrors[group]
+		m.handlesMu.RUnlock()
+		if loaded {
+			return nil
+		}
+		if failed {
+			return fmt.Errorf("%s", errMsg)
+		}
+		return fmt.Errorf("env group %s did not load", group)
+	}
+	call := &envFlight{done: make(chan struct{})}
+	m.envInflight[group] = call
+	m.envFlightMu.Unlock()
+
+	// Cleanup is deferred so it also runs when the load panics
+	// (the panic is contained at the cold-start flight): a
+	// panicking decrypt must never strand waiters on an open done
+	// channel or leak the inflight entry — the group stays
+	// unloaded and retryable.
+	defer func() {
+		m.envFlightMu.Lock()
+		delete(m.envInflight, group)
+		m.envFlightMu.Unlock()
+		close(call.done)
+	}()
+
+	var vars map[string]string
+	var err error
+	// rawDirErr is non-empty when the env.d directory itself failed
+	// its check (as opposed to a group-level decrypt failure): the
+	// failure is directory-scoped and must outlive this group's
+	// error entry so Reload re-checks the directory. The check is
+	// always fresh — a previously recorded m.envDirError is a hint,
+	// not authority: the directory may have been fixed since, and a
+	// stale refusal would disable healthy groups in other
+	// credential groups with a wrong reason.
+	var rawDirErr string
+	if info, statErr := os.Stat(m.envDir); statErr != nil && !os.IsNotExist(statErr) {
+		rawDirErr = statErr.Error()
+		err = fmt.Errorf("env.d directory: %w", statErr)
+	} else if statErr == nil {
+		if permErr := config.CheckPermissions(m.envDir, info); permErr != nil {
+			rawDirErr = permErr.Error()
+			err = fmt.Errorf("env.d directory: %w", permErr)
+		}
+	}
+	if err == nil {
+		// A missing env.d directory means no groups (LoadSingleEnvGroup
+		// returns an empty map for a missing file), mirroring eager
+		// LoadEnvGroups semantics.
+		vars, err = config.LoadSingleEnvGroup(m.envDir, group, m.envLoadOpts)
+	}
+
+	m.handlesMu.Lock()
+	if rawDirErr == "" && m.envDirError != "" {
+		// The directory checks clean now; drop the sticky error the
+		// way a passing eager reload does.
+		m.envDirError = ""
+	}
+	if err != nil {
+		m.envErrors[group] = err.Error()
+		// A directory-level failure must also record envDirError:
+		// without it, a later Reload of a plugin disabled for an
+		// insecure env.d would skip the directory re-check and load
+		// the group from the still-insecure directory, where eager
+		// reloads refuse.
+		if rawDirErr != "" && m.envDirError == "" {
+			m.envDirError = rawDirErr
+		}
+	} else {
+		m.envGroups[group] = vars
+		delete(m.envErrors, group)
+	}
+	m.handlesMu.Unlock()
+
+	return err
+}
+
+// StartCold starts a cold plugin on first use. The start runs under
+// a manager-owned context (bounded by the plugin timeouts and the
+// vault password timeout), never the caller's: a caller that gives
+// up mid-unlock only unbinds its own request — the plugin is not
+// disabled and other waiters still get their result. All callers,
+// including the initiator, wait on the single flight; the start
+// itself runs detached in its own goroutine.
+func (m *Manager) StartCold(callerCtx context.Context, name string) error {
+	if !m.lazy() {
+		return fmt.Errorf("plugin %s: cold start requested but lazy start is disabled", name)
+	}
+
+	m.handlesMu.RLock()
+	cold := m.isColdLocked(name)
+	m.handlesMu.RUnlock()
+	if !cold {
+		// Already started or disabled; the caller re-dispatches and
+		// surfaces whatever state applies.
+		return nil
+	}
+
+	m.coldMu.Lock()
+	call, ok := m.coldInflight[name]
+	if !ok {
+		call = &coldFlight{done: make(chan struct{})}
+		m.coldInflight[name] = call
+		m.coldMu.Unlock()
+		go func() {
+			// Contain panics the way the eager startLevel does: a
+			// panicking cold start must not crash the server. The
+			// flight bookkeeping sits outside the recovered closure
+			// so a panic can never skip it — waiters would hang on a
+			// done channel that never closes and the plugin could
+			// never be started again.
+			var started []string
+			err := func() (err error) {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("plugin %s cold start panicked: %v\n%s", name, r, debug.Stack())
+						err = fmt.Errorf("plugin %s cold start panicked", name)
+					}
+				}()
+				return m.runColdStart(name, &started)
+			}()
+			m.coldMu.Lock()
+			delete(m.coldInflight, name)
+			call.err = err
+			m.coldMu.Unlock()
+			close(call.done)
+			// Fire the completion hook after the flight's done channel
+			// closes (a slow callback must not delay joined callers)
+			// and after reloadMu is released inside runColdStart — a
+			// slow or panicking callback must not wedge other cold
+			// starts and reloads. The hook fires even when the overall
+			// walk failed: `started` holds only successful starts, and a
+			// dependency that came up before the target failed would
+			// otherwise run the whole session with its resources never
+			// registered — nothing re-fires the hook for it later.
+			m.notifyPluginStarted(started)
+		}()
+	} else {
+		m.coldMu.Unlock()
+	}
+
+	select {
+	case <-call.done:
+		return call.err
+	case <-callerCtx.Done():
+		return fmt.Errorf("%w: cold start of %s: %w", ErrColdStartAbandoned, name, callerCtx.Err())
+	}
+}
+
+// runColdStart serializes the start against Reload/Unload and the
+// control watcher (and satisfies preparePlugin's sequential
+// contract), then performs the actual start. started collects the
+// names of plugins the walk brought up (dependencies first), for
+// the completion hook the caller fires after the mutex is
+// released.
+func (m *Manager) runColdStart(name string, started *[]string) error {
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+	return m.startColdLocked(name, started)
+}
+
+// startColdLocked performs the cold start of one plugin; cold
+// starts are serialized globally (one hardware-token prompt at a
+// time) by holding reloadMu across the whole walk. Dependencies
+// start first, recursively; a dependency failure disables both the
+// dependency and the dependent with the dependency's root-cause
+// reason (eager topological-sort parity). A decrypt error or a
+// disabled auth provider disables the plugin (fail-closed, matching
+// eager semantics).
+func (m *Manager) startColdLocked(name string, started *[]string) error {
+	m.handlesMu.RLock()
+	shuttingDown := m.shuttingDown
+	_, disabled := m.disabled[name]
+	hasHandle := m.handles[name] != nil
+	manifest := m.manifests[name]
+	m.handlesMu.RUnlock()
+
+	if shuttingDown {
+		return ErrShuttingDown
+	}
+	if disabled || hasHandle {
+		return nil
+	}
+	if manifest == nil {
+		return fmt.Errorf("unknown plugin %s", name)
+	}
+
+	for _, dep := range manifest.DependsOn {
+		m.handlesMu.RLock()
+		_, depDisabled := m.disabled[dep]
+		depStarted := m.handles[dep] != nil
+		depManifest := m.manifests[dep]
+		m.handlesMu.RUnlock()
+		if depManifest == nil {
+			return fmt.Errorf("[dependency %s] plugin not found", dep)
+		}
+		if depDisabled {
+			m.handlesMu.RLock()
+			reason := m.disabled[dep].Reason
+			m.handlesMu.RUnlock()
+			// The eager path disables dependents of skipped plugins via
+			// the topological sort; cold start reaches here only when
+			// the dependency was disabled mid-session, so the dependent
+			// must be disabled too — otherwise every tool call retries
+			// it forever with no actionable reason.
+			m.disablePlugin(name, fmt.Sprintf("requires plugin %q which is disabled: %s", dep, reason))
+			return fmt.Errorf("[dependency %s] %s", dep, reason)
+		}
+		if !depStarted {
+			if err := m.startColdLocked(dep, started); err != nil {
+				if errors.Is(err, ErrShuttingDown) {
+					// Shutdown in progress: the dependency did not
+					// fail, the manager is going away. Disable no one.
+					return err
+				}
+				// The dependency disabled itself on its own failure
+				// path; reuse its sanitized reason for the
+				// dependent's disable entry (eager root-cause style).
+				m.handlesMu.RLock()
+				reason := m.disabled[dep].Reason
+				m.handlesMu.RUnlock()
+				if reason == "" {
+					reason = err.Error()
+				}
+				m.disablePlugin(name, fmt.Sprintf("requires plugin %q which is disabled: %s", dep, reason))
+				return fmt.Errorf("dependency %s: %w", dep, err)
+			}
+		}
+	}
+
+	if manifest.CredentialGroup != "" {
+		if err := m.ensureEnvGroup(manifest.CredentialGroup); err != nil {
+			m.disablePlugin(name, err.Error())
+			return err
+		}
+	}
+
+	// Provider policy: the same gate eager mode applies in LoadAll
+	// pass 2. Checked after the env group loads so env-resolved auth
+	// variant selections are visible, and before Load so the plugin
+	// never starts with a provider the operator disabled.
+	if reason := m.checkDisabledProvider(manifest); reason != "" {
+		m.disablePlugin(name, reason)
+		return fmt.Errorf("%s", reason)
+	}
+
+	if err := m.Load(m.coldCtx, name); err != nil {
+		if errors.Is(err, ErrShuttingDown) {
+			// Shutdown raced the cold start; not a plugin defect —
+			// no disable entry, the plugin simply never came up.
+			return err
+		}
+		m.disablePlugin(name, err.Error())
+		return err
+	}
+	*started = append(*started, name)
+	return nil
+}
+
+// OnPluginStarted registers a completion hook invoked once for
+// every plugin the cold-start machinery brings up — the target and
+// each dependency, dependency-first — after the start completes and
+// all manager locks are released. It must be set before the first
+// dispatch (the manager is constructed and LoadAll runs before the
+// server exists, and no cold start can happen before serving). The
+// hook runs in the cold-flight goroutine, outside reloadMu by
+// construction; a hook that re-enters the manager's start, reload,
+// or unload paths would self-deadlock those paths.
+func (m *Manager) OnPluginStarted(fn func(name string, h *Handle)) {
+	m.onStarted = fn
+}
+
+// notifyPluginStarted fires the completion hook for each started
+// plugin. Runs in the cold-flight goroutine after runColdStart has
+// returned (reloadMu released) and after the flight's done channel
+// closed, so a slow callback delays neither joined callers nor
+// other cold starts. Each invocation is recover-wrapped — a
+// panicking server callback is logged and skipped, never a server
+// crash. The handle is re-fetched under the lock: a concurrent
+// reload may have replaced it, and registering the current
+// handle's resources is the correct outcome. Skips plugins whose
+// handle vanished (unloaded mid-callback) and stops at shutdown.
+func (m *Manager) notifyPluginStarted(names []string) {
+	for _, name := range names {
+		m.handlesMu.RLock()
+		shuttingDown := m.shuttingDown
+		handle := m.handles[name]
+		m.handlesMu.RUnlock()
+		if shuttingDown {
+			return
+		}
+		if handle == nil || m.onStarted == nil {
+			continue
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("plugin %s started-callback panicked: %v\n%s", name, r, debug.Stack())
+				}
+			}()
+			m.onStarted(name, handle)
+		}()
+	}
+}
+
+// logColdSummary reports how many plugins stayed cold after
+// LoadAll, for the startup log.
+func (m *Manager) logColdSummary() {
+	n := len(m.ColdPlugins())
+	if n > 0 {
+		log.Printf("lazy start: %d plugin(s) cold, starting on first use", n)
+	}
+}

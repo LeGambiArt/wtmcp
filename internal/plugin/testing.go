@@ -1,5 +1,7 @@
 package plugin
 
+import "github.com/LeGambiArt/wtmcp/internal/config"
+
 // NewManagerForTest creates a Manager with no dependencies for use
 // in tests that need to populate manifests and handles directly.
 func NewManagerForTest() *Manager {
@@ -25,6 +27,16 @@ func (m *Manager) SetSessionDir(dir string) {
 	m.sessionDir = dir
 }
 
+// SetVaultPasswordCommandForTest sets the configured vault password
+// command argv, so sanitizeReason's argv redaction can be exercised
+// from other packages' tests.
+func (m *Manager) SetVaultPasswordCommandForTest(argv []string) {
+	if m.cfg == nil {
+		m.cfg = &config.Config{}
+	}
+	m.cfg.Secrets.VaultPasswordCommand = argv
+}
+
 // SetDisabledPlugin marks a plugin as disabled for testing.
 func (m *Manager) SetDisabledPlugin(name, reason string) {
 	if m.disabled == nil {
@@ -35,4 +47,13 @@ func (m *Manager) SetDisabledPlugin(name, reason string) {
 		Reason:   reason,
 		Manifest: m.manifests[name],
 	}
+}
+
+// SetLazyStartForTest marks the manager as running under lazy start,
+// so IsCold reports manifests without handles as cold.
+func (m *Manager) SetLazyStartForTest() {
+	if m.cfg == nil {
+		m.cfg = &config.Config{}
+	}
+	m.cfg.Plugins.LazyStart = true
 }

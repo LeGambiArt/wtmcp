@@ -273,6 +273,17 @@ func (p *Proxy) UnregisterPlugin(name string) {
 	p.pluginsMu.Unlock()
 }
 
+// HasPlugin reports whether the plugin is currently registered. A
+// test accessor: Load's shutdown-abort path must undo its proxy
+// registration, and the registration state is otherwise
+// unobservable.
+func (p *Proxy) HasPlugin(name string) bool {
+	p.pluginsMu.RLock()
+	defer p.pluginsMu.RUnlock()
+	_, ok := p.plugins[name]
+	return ok
+}
+
 // NewKerberosClient creates an HTTP client with a cookie jar and
 // SPNEGORoundTripper for Kerberos-authenticated plugins. If spn is
 // empty, the SPN is derived dynamically from each request's hostname.

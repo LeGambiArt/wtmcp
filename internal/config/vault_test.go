@@ -373,12 +373,12 @@ func TestVaultPasswordCloser_BytesZeroed(t *testing.T) {
 	}
 
 	// Capture the underlying cache slice before Close.
-	closer.mu.Lock()
+	closer.r.mu.Lock()
 	var captured []byte
-	for _, v := range closer.envCache {
+	for _, v := range closer.r.envCache {
 		captured = v
 	}
-	closer.mu.Unlock()
+	closer.r.mu.Unlock()
 
 	if len(captured) == 0 {
 		t.Fatal("cache should have an entry before Close")
@@ -393,15 +393,15 @@ func TestVaultPasswordCloser_BytesZeroed(t *testing.T) {
 	}
 
 	// Verify map is empty.
-	closer.mu.Lock()
-	n := len(closer.envCache)
-	closer.mu.Unlock()
+	closer.r.mu.Lock()
+	n := len(closer.r.envCache)
+	closer.r.mu.Unlock()
 	if n != 0 {
 		t.Errorf("envCache should be empty after Close, got %d entries", n)
 	}
 }
 
-func TestVaultPasswordCloser_NilMu(t *testing.T) {
+func TestVaultPasswordCloser_NilResolver(t *testing.T) {
 	var c VaultPasswordCloser
 	if err := c.Close(); err != nil {
 		t.Errorf("Close on zero-value should return nil, got %v", err)
@@ -420,5 +420,21 @@ func TestVaultPasswordCloser_DoubleClose(t *testing.T) {
 	}
 	if err := closer.Close(); err != nil {
 		t.Errorf("second Close: %v", err)
+	}
+}
+
+// TestReadPasswordFile_WhitespaceOnly pins ansible str.strip()
+// parity for the degenerate case: a file of blanks is empty, not a
+// password (mirrors the vault password command source).
+func TestReadPasswordFile_WhitespaceOnly(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "blanks")
+	if err := os.WriteFile(path, []byte(" \t\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPasswordFile(path); err == nil {
+		t.Fatal("whitespace-only password file must be rejected")
+	} else if !strings.Contains(err.Error(), "empty") {
+		t.Errorf("error = %v, want empty-file error", err)
 	}
 }

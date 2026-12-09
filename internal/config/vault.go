@@ -1,97 +1,392 @@
 package config
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // SecretsConfig holds vault-related configuration. The
 // VaultPasswordFile field points to a file containing the default
-// vault password. VaultIDs maps vault ID labels to password files
-// for multi-password support (Ansible Vault 1.2).
+// vault password. VaultPasswordCommand is an argv array whose stdout
+// is the default vault password, letting the password come from a
+// broker (an age/YubiKey secret broker, systemd-creds, pass, ...)
+// instead of a cleartext file. VaultPasswordKeyring names a keyring
+// entry holding the default vault password. VaultIDs maps vault ID
+// labels to password files for multi-password support (Ansible
+// Vault 1.2).
 type SecretsConfig struct {
-	VaultPasswordFile string            `yaml:"vault_password_file"`
-	VaultIDs          map[string]string `yaml:"vault_ids"`
+	VaultPasswordFile           string            `yaml:"vault_password_file"`
+	VaultPasswordCommand        []string          `yaml:"vault_password_command"`
+	VaultPasswordCommandTimeout time.Duration     `yaml:"vault_password_command_timeout"`
+	VaultPasswordKeyring        string            `yaml:"vault_password_keyring"`
+	VaultPasswordKeyringTimeout time.Duration     `yaml:"vault_password_keyring_timeout"`
+	VaultIDs                    map[string]string `yaml:"vault_ids"`
 }
+
+// defaultVaultCommandTimeout bounds a single vault password command
+// exec. Hardware-token brokers (YubiKey touch) can be slow, but the
+// resolution sits on the startup path, so the wait is not unbounded.
+const defaultVaultCommandTimeout = 60 * time.Second
+
+// defaultVaultKeyringTimeout bounds a single keyring read. A locked
+// Secret Service collection shows an unlock prompt that nobody may
+// answer (SSH sessions, post-screen-lock), and go-keyring's prompt
+// handling blocks indefinitely — the read must not hang a cold
+// start (which holds the reload mutex) forever.
+const defaultVaultKeyringTimeout = 60 * time.Second
+
+// vaultCommandTransientRetry bounds how long a command failure is
+// cached before a retry is permitted. A missed hardware-token touch
+// (timeout) or a wrong PIN (fast broker error) during an unattended
+// cold start must not brick the vault ID for the process lifetime,
+// but the window is deliberately independent of the configured
+// command timeout — a short configured timeout must not permit an
+// exec storm via repeated plugin_reload calls.
+const vaultCommandTransientRetry = 60 * time.Second
+
+// vaultCommandTransientMax is the number of consecutive failures
+// after which the failure is cached as definitive: an
+// LLM-triggerable plugin_reload loop must not serialize unbounded
+// broker waits behind the reload mutex, and a broken broker must
+// still fail fast for good.
+const vaultCommandTransientMax = 3
+
+// vaultCommandCloseJoinTimeout bounds how long Close waits for
+// in-flight broker execs after cancelling them. A cancelled exec
+// dies within WaitDelay of the kill being armed (grandchildren
+// holding the pipes are the slow case), so the window is generous;
+// it exists so a wedged broker can never hang shutdown.
+const vaultCommandCloseJoinTimeout = 10 * time.Second
+
+// vaultKeyringDefinitiveRetry bounds how long an at-cap keyring
+// failure is cached before the lock state is re-probed. Unlike a
+// broken broker, a locked Secret Service collection is external
+// state that changes without any wtmcp action — the operator
+// unlocks the desktop and expects the next reload to work.
+// Caching the failure for the process lifetime would lock every
+// encrypted group out until restart after a transient
+// screen-lock. The window keeps the storm bound: at most one
+// keyring read per window while the collection stays locked.
+const vaultKeyringDefinitiveRetry = 5 * time.Minute
+
+// keyringCacheKey is the strike/negative cache key for the
+// keyring source. Unlike the command source, the keyring read is
+// vault-ID-blind (one Secret Service entry serves every ID), so
+// the retry budget is shared: G encrypted groups with a locked
+// collection cost one budget, not G.
+const keyringCacheKey = "keyring:"
+
+// vaultNow is the clock for transient-expiry decisions; a var so
+// tests advance time without sleeping. Not synchronized — the
+// config package's tests are already serialized by their global
+// env-var usage.
+var vaultNow = time.Now
+
+// maxVaultIDLen bounds vault ID labels in config map keys.
+const maxVaultIDLen = 64
 
 // vaultIDConfigPattern validates vault ID labels in config map keys.
 var vaultIDConfigPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-const maxVaultIDLen = 64
+// errVaultResolverClosed is returned when the command source runs
+// after Close (shutdown).
+var errVaultResolverClosed = errors.New("vault password resolver is closed")
 
-// VaultPasswordCloser zeros cached vault passwords. Call during
-// shutdown for best-effort memory hygiene. Note: Go's GC may retain
-// copies from prior readEnvCached calls -- this is best-effort only.
-type VaultPasswordCloser struct {
-	mu       *sync.Mutex
-	envCache map[string][]byte
+// vaultCommandResult caches the outcome of one vault password command
+// exec. Successes are cached for the process lifetime: each exec may
+// require a hardware token touch, so a healthy broker runs at most
+// once per vault ID per process. Failures are retried: they expire
+// after vaultCommandTransientRetry and are retried at most
+// vaultCommandTransientMax consecutive times, after which they are
+// cached as definitive — a broken broker must not turn N encrypted
+// credential groups into N unbounded waits.
+type vaultCommandResult struct {
+	password []byte
+	err      error
+	// transient marks a retryable failure; expires is when the
+	// cached entry stops being served (transient entries only).
+	transient bool
+	expires   time.Time
 }
 
-// Close zeros and deletes all cached vault password entries.
+// copy returns a copy of the cached password so callers cannot zero
+// the cached bytes.
+func (r *vaultCommandResult) copy() ([]byte, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	cp := make([]byte, len(r.password))
+	copy(cp, r.password)
+	return cp, nil
+}
+
+// inflightVaultCommand deduplicates concurrent command execs for the
+// same vault ID (single-flight).
+type inflightVaultCommand struct {
+	done chan struct{}
+	res  *vaultCommandResult
+}
+
+// vaultResolver resolves vault passwords by vault ID. Env-var
+// passwords are cached on first read and unset from the process
+// environment. Password files are re-read on each call to pick up
+// rotations. The command source is cached per vault ID for the
+// process lifetime (each exec may cost a hardware token touch) and
+// runs outside the mutex: a touch wait of up to the timeout must not
+// block concurrent resolutions.
+type vaultResolver struct {
+	cfg *Config
+
+	mu       sync.Mutex
+	envCache map[string][]byte
+	consumed map[string]bool
+
+	// cmdCache is keyed by vault ID ("" for the default password);
+	// one command can return different passwords per ID, so results
+	// are never shared across IDs.
+	cmdCache map[string]*vaultCommandResult
+	inflight map[string]*inflightVaultCommand
+	// transientStrikes counts consecutive transient failures per
+	// cache key: vault ID for the command source (one command can
+	// return different passwords per ID), the shared
+	// keyringCacheKey for the keyring source (ID-blind read).
+	transientStrikes map[string]int
+
+	closed bool
+	// source labels the first source that successfully answered a
+	// resolve, for diagnostics: the doctor labeler cannot re-derive
+	// it from the environment afterwards because env sources unset
+	// their vars on first read.
+	source string
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// VaultPasswordCloser cancels in-flight command execs and zeros
+// cached vault passwords. Call during shutdown for best-effort
+// memory hygiene. Note: Go's GC may retain copies from prior
+// readEnvCached calls -- this is best-effort only.
+type VaultPasswordCloser struct {
+	r *vaultResolver
+}
+
+// Close cancels in-flight command execs, zeros and deletes all
+// cached vault password entries.
 func (c *VaultPasswordCloser) Close() error {
-	if c.mu == nil {
+	if c.r == nil {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k, v := range c.envCache {
+	return c.r.close()
+}
+
+// Source returns a label for the first source that successfully
+// answered a resolve in this process ("" if none did). It lets
+// diagnostics report the effective source even after env vars were
+// consumed by an earlier resolve. Read-only; never resolves.
+func (c *VaultPasswordCloser) Source() string {
+	if c.r == nil {
+		return ""
+	}
+	c.r.mu.Lock()
+	defer c.r.mu.Unlock()
+	return c.r.source
+}
+
+func (r *vaultResolver) close() error {
+	r.cancel()
+
+	// Join in-flight broker execs before returning (bounded by
+	// vaultCommandCloseJoinTimeout). Cancelling the context only
+	// ARMS the kill — killProcessGroup is delivered asynchronously
+	// by the exec machinery — and the broker runs in its own
+	// process group, outside the reach of a group kill of wtmcp.
+	// Exiting before the kill lands orphans a broker that may
+	// still hold the hardware-token prompt: the operator's next
+	// touch is consumed by the orphan and the respawned instance
+	// burns a strike on the timeout.
+	r.mu.Lock()
+	calls := make([]*inflightVaultCommand, 0, len(r.inflight))
+	for _, call := range r.inflight {
+		calls = append(calls, call)
+	}
+	r.mu.Unlock()
+	// Real wall time, not the test clock: shutdown pacing must not
+	// depend on the transient-expiry fake.
+	deadline := time.Now().Add(vaultCommandCloseJoinTimeout)
+	for _, call := range calls {
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			break
+		}
+		select {
+		case <-call.done:
+		case <-time.After(wait):
+			// Outlived the join window: left to the OS rather
+			// than hanging shutdown on a wedged broker.
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.closed = true
+	for k, v := range r.envCache {
 		for i := range v {
 			v[i] = 0
 		}
-		delete(c.envCache, k)
+		delete(r.envCache, k)
+	}
+	for k, res := range r.cmdCache {
+		if res.password != nil {
+			for i := range res.password {
+				res.password[i] = 0
+			}
+			res.password = nil
+		}
+		// A cached success must never read back as a zero-length
+		// password with a nil error after Close: give every
+		// zeroed entry the closed error (negative-cache entries
+		// keep their real error).
+		if res.err == nil {
+			res.err = errVaultResolverClosed
+		}
+		delete(r.cmdCache, k)
 	}
 	return nil
 }
 
 // ResolveVaultPassword returns a closure that resolves vault
-// passwords by vault ID, and a closer that zeros the cache.
-// The closure caches env var values on first read and unsets them
-// from the process environment. File-based sources are re-read on
-// each call to pick up rotations.
-//
-// The returned closure is safe for concurrent use.
+// passwords by vault ID, and a closer that cancels in-flight command
+// execs and zeros the caches. The returned closure is safe for
+// concurrent use.
 func ResolveVaultPassword(cfg *Config) (func(vaultID string) ([]byte, error), *VaultPasswordCloser) {
-	var (
-		mu       sync.Mutex
-		envCache = make(map[string][]byte)
-		consumed = make(map[string]bool)
-	)
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &vaultResolver{
+		cfg:              cfg,
+		envCache:         make(map[string][]byte),
+		consumed:         make(map[string]bool),
+		cmdCache:         make(map[string]*vaultCommandResult),
+		inflight:         make(map[string]*inflightVaultCommand),
+		transientStrikes: make(map[string]int),
+		ctx:              ctx,
+		cancel:           cancel,
+	}
+	return r.resolve, &VaultPasswordCloser{r: r}
+}
 
-	resolver := func(vaultID string) ([]byte, error) {
-		mu.Lock()
-		defer mu.Unlock()
+func (r *vaultResolver) resolve(vaultID string) ([]byte, error) {
+	r.mu.Lock()
 
-		if vaultID != "" {
-			password, err := resolveNamedVaultID(cfg, vaultID, envCache, consumed)
+	if vaultID != "" {
+		password, err := r.resolveNamedVaultIDLocked(vaultID)
+		if password != nil || err != nil {
+			if err == nil && r.source == "" {
+				r.source = "vault ID " + vaultID
+			}
+			r.mu.Unlock()
 			if err != nil {
 				return nil, err
 			}
-			if password != nil {
-				return password, nil
-			}
+			return password, nil
 		}
-
-		return resolveDefaultPassword(cfg, envCache, consumed)
+		// No per-ID source matched: fall through to the default
+		// chain preserving the original vault ID, so an ID-aware
+		// command source can distinguish it. Results are cached
+		// per ID and never reused for other IDs.
 	}
 
-	closer := &VaultPasswordCloser{mu: &mu, envCache: envCache}
-	return resolver, closer
-}
-
-// resolveNamedVaultID tries per-ID sources before falling back to
-// the default chain.
-func resolveNamedVaultID(cfg *Config, vaultID string, envCache map[string][]byte, consumed map[string]bool) ([]byte, error) {
-	envKey := "WTMCP_VAULT_PASSWORD_" + strings.ToUpper(vaultID)
-	if password := readEnvCached(envKey, envCache, consumed); password != nil {
+	// Default chain, in priority order. Env and file sources are
+	// fast and run under the lock; the command source execs outside
+	// it (it may block on a hardware token for up to the timeout).
+	if password := readEnvCached("WTMCP_VAULT_PASSWORD", r.envCache, r.consumed); password != nil {
+		if r.source == "" {
+			r.source = "env var"
+		}
+		r.mu.Unlock()
 		return password, nil
 	}
 
-	if cfg.Secrets.VaultIDs != nil {
-		if path, ok := cfg.Secrets.VaultIDs[vaultID]; ok && path != "" {
+	if fileEnv := readEnvCached("WTMCP_VAULT_PASSWORD_FILE", r.envCache, r.consumed); fileEnv != nil {
+		password, err := ReadPasswordFile(string(fileEnv))
+		if err == nil && r.source == "" {
+			r.source = "env var file"
+		}
+		r.mu.Unlock()
+		return password, err
+	}
+
+	if len(r.cfg.Secrets.VaultPasswordCommand) > 0 {
+		r.mu.Unlock()
+		password, err := r.resolveCommand(vaultID)
+		if err == nil {
+			// Label under the mutex: an unlocked fast-path read of
+			// r.source here races the locked write from a concurrent
+			// resolver (formal data race even for a diagnostic label).
+			r.mu.Lock()
+			if r.source == "" {
+				r.source = "command"
+			}
+			r.mu.Unlock()
+		}
+		return password, err
+	}
+
+	if r.cfg.Secrets.VaultPasswordKeyring != "" {
+		key := r.cfg.Secrets.VaultPasswordKeyring
+		// Outside the mutex: a hung Secret Service daemon must not
+		// block concurrent resolutions, and the read is bounded by
+		// vault_password_keyring_timeout with the command source's
+		// failure-strike policy.
+		r.mu.Unlock()
+		password, err := r.resolveKeyring(key)
+		if err == nil {
+			// Label under the mutex: this branch has no single-flight,
+			// so a concurrent resolver's locked write lands inside the
+			// unlocked-read window above (data race without the lock).
+			r.mu.Lock()
+			if r.source == "" {
+				r.source = "keyring"
+			}
+			r.mu.Unlock()
+		}
+		return password, err
+	}
+
+	if r.cfg.Secrets.VaultPasswordFile != "" {
+		password, err := ReadPasswordFile(r.cfg.Secrets.VaultPasswordFile)
+		if err == nil && r.source == "" {
+			r.source = "config file"
+		}
+		r.mu.Unlock()
+		return password, err
+	}
+
+	r.mu.Unlock()
+	return nil, fmt.Errorf("no vault password configured — set WTMCP_VAULT_PASSWORD, " +
+		"WTMCP_VAULT_PASSWORD_FILE, secrets.vault_password_command, " +
+		"secrets.vault_password_keyring, or secrets.vault_password_file in config.yaml")
+}
+
+// resolveNamedVaultIDLocked tries per-ID sources before falling back
+// to the default chain. A nil password with nil error means no
+// per-ID source matched. Must be called with r.mu held.
+func (r *vaultResolver) resolveNamedVaultIDLocked(vaultID string) ([]byte, error) {
+	envKey := "WTMCP_VAULT_PASSWORD_" + strings.ToUpper(vaultID)
+	if password := readEnvCached(envKey, r.envCache, r.consumed); password != nil {
+		return password, nil
+	}
+
+	if r.cfg.Secrets.VaultIDs != nil {
+		if path, ok := r.cfg.Secrets.VaultIDs[vaultID]; ok && path != "" {
 			return ReadPasswordFile(path)
 		}
 	}
@@ -99,23 +394,189 @@ func resolveNamedVaultID(cfg *Config, vaultID string, envCache map[string][]byte
 	return nil, nil
 }
 
-// resolveDefaultPassword tries the default password sources in
-// priority order.
-func resolveDefaultPassword(cfg *Config, envCache map[string][]byte, consumed map[string]bool) ([]byte, error) {
-	if password := readEnvCached("WTMCP_VAULT_PASSWORD", envCache, consumed); password != nil {
-		return password, nil
+// resolveCommand resolves the vault password via the configured
+// command, exec'ing outside the resolver mutex with single-flight
+// dedup per vault ID. Both successes and failures are cached for the
+// process lifetime (negative caching): a broken or absent broker
+// must not turn N encrypted credential groups into N timeout waits.
+// Command failure is a hard error — it never falls through to the
+// weaker file sources.
+//
+// Every copy of a cached result is taken while holding r.mu:
+// close() zeroes cache entries in place under the same mutex, so an
+// unlocked copy could observe a torn or all-zero password and
+// present it as a success.
+// cachedCommandResultLocked returns the cached result for vaultID
+// after applying the transient-expiry rule: an expired transient
+// entry is deleted and reported absent so the caller re-execs. Must
+// be called with r.mu held.
+func (r *vaultResolver) cachedCommandResultLocked(vaultID string) (*vaultCommandResult, bool) {
+	res, ok := r.cmdCache[vaultID]
+	if !ok {
+		return nil, false
 	}
-
-	if fileEnv := readEnvCached("WTMCP_VAULT_PASSWORD_FILE", envCache, consumed); fileEnv != nil {
-		return ReadPasswordFile(string(fileEnv))
+	if res.transient && !vaultNow().Before(res.expires) {
+		delete(r.cmdCache, vaultID)
+		return nil, false
 	}
+	return res, true
+}
 
-	if cfg.Secrets.VaultPasswordFile != "" {
-		return ReadPasswordFile(cfg.Secrets.VaultPasswordFile)
+// recordCommandResultLocked caches a command result under the
+// transient retry policy. Must be called with r.mu held.
+func (r *vaultResolver) recordCommandResultLocked(vaultID string, res *vaultCommandResult) {
+	if res.err != nil {
+		// Every failure is transient up to the cap: timeouts (a
+		// missed hardware-token touch) and fast errors alike (a
+		// wrong YubiKey PIN answered by the broker in milliseconds —
+		// operator-correctable without a restart). The cap bounds the
+		// worst case at vaultCommandTransientMax execs per vault ID
+		// per process, so a broken broker still fails fast for good.
+		r.transientStrikes[vaultID]++
+		if r.transientStrikes[vaultID] < vaultCommandTransientMax {
+			res.transient = true
+			res.expires = vaultNow().Add(vaultCommandTransientRetry)
+		}
+		// At or above the cap the failure is cached as definitive.
+	} else {
+		delete(r.transientStrikes, vaultID)
 	}
+	r.cmdCache[vaultID] = res
+}
 
-	return nil, fmt.Errorf("no vault password configured — " +
-		"set WTMCP_VAULT_PASSWORD or secrets.vault_password_file in config.yaml")
+// resolveKeyring resolves the vault password via the keyring source,
+// reading outside the resolver mutex. Successes are never cached —
+// re-reading picks up rotation. Failures follow the command source's
+// policy: transient for vaultCommandTransientRetry, definitive after
+// vaultCommandTransientMax consecutive strikes, so a locked keyring
+// under an LLM-driven plugin_reload loop cannot serialize unbounded
+// timeout waits behind the reload mutex.
+func (r *vaultResolver) resolveKeyring(key string) ([]byte, error) {
+	// The read is ID-blind: one Secret Service entry serves every
+	// vault ID, so the strike and negative caches are shared across
+	// IDs (keyringCacheKey). A per-ID key would multiply the
+	// serialized timeout waits by the number of encrypted groups.
+	cacheKey := keyringCacheKey
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, errVaultResolverClosed
+	}
+	if res, ok := r.cachedCommandResultLocked(cacheKey); ok {
+		// Only failures are ever stored; a hit is a negative cache
+		// entry (transient or definitive).
+		password, err := res.copy()
+		r.mu.Unlock()
+		return password, err
+	}
+	r.mu.Unlock()
+
+	timeout := r.cfg.Secrets.VaultPasswordKeyringTimeout
+	if timeout <= 0 {
+		timeout = defaultVaultKeyringTimeout
+	}
+	password, err := readVaultPasswordKeyring(key, timeout)
+
+	r.mu.Lock()
+	switch {
+	case r.closed:
+		// Close ran while the read was in flight; zero the result
+		// instead of recording it after Close.
+		if password != nil {
+			for i := range password {
+				password[i] = 0
+			}
+			password = nil
+		}
+		err = errVaultResolverClosed
+	case err != nil:
+		r.transientStrikes[cacheKey]++
+		res := &vaultCommandResult{err: err}
+		if r.transientStrikes[cacheKey] < vaultCommandTransientMax {
+			res.transient = true
+			res.expires = vaultNow().Add(vaultCommandTransientRetry)
+		} else {
+			// At or above the cap the failure outlives the transient
+			// window, but not the process: the keyring's failure mode
+			// (a locked collection) is external state that can change
+			// without a restart, so the entry expires and the lock
+			// state is re-probed after vaultKeyringDefinitiveRetry.
+			res.transient = true
+			res.expires = vaultNow().Add(vaultKeyringDefinitiveRetry)
+		}
+		r.cmdCache[cacheKey] = res
+	default:
+		delete(r.transientStrikes, cacheKey)
+		delete(r.cmdCache, cacheKey)
+	}
+	r.mu.Unlock()
+	return password, err
+}
+
+func (r *vaultResolver) resolveCommand(vaultID string) ([]byte, error) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, errVaultResolverClosed
+	}
+	if res, ok := r.cachedCommandResultLocked(vaultID); ok {
+		password, err := res.copy()
+		r.mu.Unlock()
+		return password, err
+	}
+	if call := r.inflight[vaultID]; call != nil {
+		r.mu.Unlock()
+		<-call.done
+		r.mu.Lock()
+		var password []byte
+		var err error
+		if res, ok := r.cachedCommandResultLocked(vaultID); ok {
+			password, err = res.copy()
+		} else if call.res != nil {
+			password, err = call.res.copy()
+		} else {
+			err = errVaultResolverClosed
+		}
+		r.mu.Unlock()
+		return password, err
+	}
+	call := &inflightVaultCommand{done: make(chan struct{})}
+	r.inflight[vaultID] = call
+	r.mu.Unlock()
+
+	res := r.execVaultPasswordCommand(vaultID)
+
+	r.mu.Lock()
+	delete(r.inflight, vaultID)
+	if r.closed {
+		// Close ran while the command was in flight; zero the
+		// result instead of repopulating the cache after Close.
+		if res.password != nil {
+			for i := range res.password {
+				res.password[i] = 0
+			}
+			res.password = nil
+		}
+		res.err = errVaultResolverClosed
+	} else {
+		r.recordCommandResultLocked(vaultID, res)
+	}
+	password, err := res.copy()
+	r.mu.Unlock()
+
+	call.res = res
+	close(call.done)
+	return password, err
+}
+
+func (r *vaultResolver) execVaultPasswordCommand(vaultID string) *vaultCommandResult {
+	timeout := r.cfg.Secrets.VaultPasswordCommandTimeout
+	if timeout <= 0 {
+		timeout = defaultVaultCommandTimeout
+	}
+	password, err := runVaultPasswordCommand(r.ctx, r.cfg.Secrets.VaultPasswordCommand, vaultID, timeout)
+	return &vaultCommandResult{password: password, err: err}
 }
 
 // readEnvCached reads an environment variable, caching the value on
@@ -174,8 +635,11 @@ func ReadPasswordFile(path string) ([]byte, error) {
 	}
 
 	data = stripTrailingNewline(data)
-	if len(data) == 0 {
-		return nil, fmt.Errorf("vault password file is empty: %s", path)
+	// Whitespace-only passwords are rejected the way ansible's
+	// str.strip() treats them — empty. A file of blanks is a
+	// misconfiguration, not a password.
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("vault password file is empty (whitespace-only): %s", path)
 	}
 
 	return data, nil
@@ -225,6 +689,49 @@ func ValidateVaultIDConfigs(ids map[string]string) error {
 		if !vaultIDConfigPattern.MatchString(id) {
 			return fmt.Errorf("invalid vault ID %q in config: must match [a-zA-Z0-9_-]+", id)
 		}
+	}
+	return nil
+}
+
+// ValidateVaultPasswordCommand validates the command source config.
+// argv[0] must be an absolute path: wtmcp is spawned by MCP clients
+// that control the inherited PATH, and a bare command name would let
+// a client-planted shim proxy the broker and capture the vault
+// password. An empty slice means the source is unset. A zero timeout
+// means the default; a negative one is a config error.
+func ValidateVaultPasswordCommand(argv []string, timeout time.Duration) error {
+	if len(argv) == 0 {
+		return nil
+	}
+	if argv[0] == "" {
+		return fmt.Errorf("secrets.vault_password_command: first element must not be empty")
+	}
+	if !filepath.IsAbs(argv[0]) {
+		return fmt.Errorf(
+			"secrets.vault_password_command: %q must be an absolute path (PATH lookup is not allowed)",
+			argv[0],
+		)
+	}
+	for i, arg := range argv {
+		if arg == "" {
+			return fmt.Errorf("secrets.vault_password_command: element %d must not be empty", i)
+		}
+	}
+	if timeout < 0 {
+		return fmt.Errorf("secrets.vault_password_command_timeout must be positive, got %s", timeout)
+	}
+	return nil
+}
+
+// ValidateVaultPasswordKeyring validates the keyring source config.
+// An empty key means the source is unset. A zero timeout means the
+// default; a negative one is a config error.
+func ValidateVaultPasswordKeyring(key string, timeout time.Duration) error {
+	if key == "" {
+		return nil
+	}
+	if timeout < 0 {
+		return fmt.Errorf("secrets.vault_password_keyring_timeout must be positive, got %s", timeout)
 	}
 	return nil
 }

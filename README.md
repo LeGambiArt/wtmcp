@@ -473,11 +473,135 @@ The vault password is resolved in priority order:
 
 1. `WTMCP_VAULT_PASSWORD` environment variable (CI/CD convenience)
 2. `WTMCP_VAULT_PASSWORD_FILE` environment variable (path to file)
-3. `secrets.vault_password_file` in config.yaml (recommended)
+3. `secrets.vault_password_command` in config.yaml (broker-backed,
+   recommended for workstations)
+4. `secrets.vault_password_keyring` in config.yaml (OS keyring)
+5. `secrets.vault_password_file` in config.yaml (cleartext file,
+   weakest)
 
-For production and workstations, prefer file-based passwords. Env
-vars are intended for CI/CD pipelines where mounting a file is
-inconvenient.
+The cleartext file answers only when no stronger source is
+configured. An explicitly configured command or keyring source that
+fails is a hard error — it never silently falls back to the weaker
+file, so a typo or a reset keyring cannot quietly downgrade you.
+
+For CI/CD pipelines, env vars are convenient where mounting a file
+is impractical.
+
+#### Command Source (secret brokers)
+
+The password can come from any command that prints it to stdout,
+so it never sits in plaintext on disk:
+
+```yaml
+secrets:
+  # argv array, no shell. argv[0] must be an absolute path.
+  vault_password_command:
+    ["/usr/local/bin/my-broker", "decrypt", "~/.config/wtmcp/vault-pass.age"]
+  vault_password_command_timeout: "60s"   # optional, default 60s
+```
+
+Compatible brokers include age-based YubiKey secret brokers
+(decryption requires a hardware touch, so a stolen disk alone
+cannot decrypt env.d files), `systemd-creds decrypt` (TPM2-backed),
+`pass`, `op read` (1Password), and `bw get` (Bitwarden).
+
+Behavior:
+
+- The command runs lazily on first decryption need — no encrypted
+  env.d files, no exec. Successes are cached for the process
+  lifetime, so a healthy broker runs at most once per vault ID.
+  Failures are retried after 60 seconds, at most 3 consecutive
+  times — a missed hardware-token touch or a wrong PIN does not
+  require a restart, but a broker that keeps failing stops costing
+  waits.
+- The child receives `WTMCP_VAULT_ID` (set but empty for the
+  default password), so one command can serve multiple vault IDs.
+- `~` and `~/` prefixes in argv elements expand to the home
+  directory. Environment variable expansion is deliberately not
+  performed on argv.
+- stdout is the password with one trailing newline stripped, capped
+  at 4 KiB. stderr is mirrored to the server's stderr on success and
+  included in error messages on failure. Password output never
+  appears in errors or logs.
+- The child environment is filtered of interpreter and loader
+  injection vectors (`BASH_ENV`, `PYTHONPATH`, `NODE_OPTIONS`,
+  `LD_PRELOAD`, ...) because the MCP client that spawns wtmcp
+  controls the inherited environment and a script-based broker
+  (e.g. `pass`) would otherwise execute attacker code inside the
+  password-producing process. Brokers that legitimately need any
+  of these variables will not work. The filter is best-effort
+  defense in depth, not a boundary: the same spawner controls
+  `WTMCP_WORKDIR`/`HOME` (and therefore which config.yaml — and
+  broker — wtmcp loads), and multi-binary brokers resolve their
+  children through the inherited `PATH`. Treat config.yaml as
+  code and the spawn environment as trusted input.
+- The command runs with your user's privileges — treat config.yaml
+  as code. The broker's file argument (for example the `.age` path)
+  is not validated by wtmcp; its permissions are your
+  responsibility.
+
+Trade-off: a broker that needs a hardware touch blocks decryption
+for up to the timeout, and some MCP clients give up and respawn a
+hung server after ~30s. For client-spawned servers prefer the
+systemd setup below or a password file, or use a broker with an
+agent cache so one touch covers a whole session.
+
+#### Running Under systemd (TPM2, no password anywhere)
+
+When wtmcp runs as a systemd service, systemd can decrypt the
+password with the machine's TPM:
+
+```bash
+# One-time: encrypt the password with the host TPM
+systemd-creds encrypt --name=wtmcp-vault \
+    ~/.vault-pass ~/.config/wtmcp/vault-pass.cred
+```
+
+```ini
+# systemd unit
+[Service]
+LoadCredentialEncrypted=wtmcp-vault:/home/user/.config/wtmcp/vault-pass.cred
+```
+
+```yaml
+# config.yaml — systemd exposes the plaintext at runtime only,
+# never on disk
+secrets:
+  vault_password_file: /run/credentials/wtmcp.service/wtmcp-vault
+```
+
+#### Keyring Source
+
+Store the vault password in the OS keyring:
+
+```bash
+# Linux (Secret Service)
+secret-tool store --label='wtmcp vault password' \
+    service wtmcp.__vault__ username default
+```
+
+```yaml
+secrets:
+  vault_password_keyring: default
+  vault_password_keyring_timeout: "60s"   # optional, default 60s
+```
+
+On macOS, create a Keychain password item with service
+`wtmcp.__vault__` and account `default`. The entry is re-read on each use, so
+rotation works without a restart. A missing entry is a hard error —
+the source never falls back to the cleartext file.
+
+The read is bounded by the timeout: a locked Secret Service
+collection blocks the underlying D-Bus prompt indefinitely (SSH
+sessions, post-screen-lock), and under lazy start the resolution
+sits on the cold-start path. On timeout the failure follows the
+command source's retry policy — retried after 60 seconds, at most
+3 consecutive times — with one difference: the budget is shared
+across vault IDs (the keyring entry is ID-blind), and past the cap
+the lock state is re-probed every 5 minutes instead of caching the
+failure until restart. A locked collection is external state that
+unlocking the desktop changes, so a transient screen-lock recovers
+on the next re-probe or successful read.
 
 ### Multi-Password Support (Vault IDs)
 
@@ -539,11 +663,60 @@ them does not remove the plaintext from git history. Rotate the
 affected credentials after migrating and consider using
 `git filter-repo` to remove the old plaintext from history.
 
+### Lazy Plugin Start
+
+With a hardware-token broker, decrypting every credential group at
+startup costs an unlock ceremony per server start — even in
+sessions that never use those plugins. `plugins.lazy_start` defers
+both the decryption and the plugin process start to the **first
+tool call** that needs the plugin:
+
+```yaml
+plugins:
+    lazy_start: true
+```
+
+- Plugins stay **cold** after startup: their tools still list
+  (from plugin.yaml) and are searchable via `tool_search`
+  (labeled `cold` in the category summary), but no credentials
+  are decrypted and no handler process exists until first use.
+  `plugin_list` shows `cold` for them.
+- The first tool call on a cold plugin pays: credential decryption
+  (possibly the full vault unlock, bounded by
+  `vault_password_command_timeout`), process start, and the init
+  handshake. Concurrent callers wait on the same start. Clients
+  with short tool-call timeouts should raise them for
+  broker-backed setups, or watch for the `notifications/progress`
+  message sent when the request carries a progress token.
+- A failed unlock disables the plugin. The tool result and
+  `plugin_list` show a masked recovery hint (the verbatim reason
+  stays in the server log and `wtmcpctl check`); the model is
+  steered to `plugin_reload` after the retry window, and its
+  reply is masked the same way. Broker failures are retried after
+  60 seconds (max 3 consecutive): fix the cause (e.g. re-enter the
+  YubiKey PIN), then `plugin_reload` after the retry window
+  recovers the plugin without a restart.
+- A caller that cancels mid-unlock does **not** disable the plugin;
+  the next call retries.
+- `plugin_reload` on a cold plugin is a no-op — the reload control
+  command cannot force the unlock ceremony.
+- Auth-providing plugins still load eagerly at startup (domain
+  routing needs them), including their credential decryption.
+- Resources provided by cold plugins's handlers appear only after
+  the plugin starts; some clients fetch `resources/list` only once
+  at startup and may not see them until reconnect. Context-file
+  resources are unaffected.
+- `wtmcp check` reports cold groups without decrypting them; use
+  `wtmcpctl check --decrypt` to opt into the full eager validation
+  (this costs the unlock).
+
 ### Reloading Encrypted Credentials
 
 Credential changes take effect on `plugin_reload` without a server
-restart. The vault password is re-read from its source on each
-reload, so password rotations are picked up automatically.
+restart. File and keyring password sources are re-read on each
+reload, so password rotations are picked up automatically. The
+command source keeps its process-lifetime cache (one exec per vault
+ID); restart the server to pick up a rotated broker password.
 
 ### Security Notes
 
