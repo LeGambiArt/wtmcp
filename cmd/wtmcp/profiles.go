@@ -84,15 +84,12 @@ func profileTransportOptions(cfg *config.Config, resolver *profile.Resolver, pro
 		return nil, nil
 	}
 
+	// Shared with 'wtmcpctl profile check' so both reject the same configs.
+	if err := profile.CheckTransport(cfg.Server); err != nil {
+		return nil, err
+	}
+
 	if cfg.Server.Transport == config.TransportStreamableHTTP {
-		// Profiles identify agents by their verified client certificate.
-		// Anything weaker than require would let a client connect with no
-		// cert and fall through to the default profile.
-		if cfg.Server.TLS == nil || cfg.Server.TLS.ClientAuth != config.ClientAuthRequire {
-			return nil, fmt.Errorf(
-				"profiles are configured with the %s transport, so server.tls.client_auth must be %q",
-				config.TransportStreamableHTTP, config.ClientAuthRequire)
-		}
 		return []transport.Option{
 			transport.WithHTTPContextFunc(httpProfileContextFunc(resolver)),
 		}, nil

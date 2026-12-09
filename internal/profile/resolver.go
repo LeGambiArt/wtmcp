@@ -139,7 +139,7 @@ func NewResolver(defaultProfile string, loaded *config.ProfileLoadResult) (*Reso
 		loaded = &config.ProfileLoadResult{}
 	}
 	r := &Resolver{
-		configured:     len(loaded.Definitions) > 0 || len(loaded.Rules) > 0,
+		configured:     hasProfiles(loaded),
 		defaultProfile: defaultProfile,
 		rules:          make(map[ruleKey]string),
 		ruleFiles:      make(map[ruleKey]string),
