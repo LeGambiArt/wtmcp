@@ -363,5 +363,6 @@ correctness).
   now; a revoked-but-unexpired cert still matches its rule.
 - **No profile inheritance** — profiles are flat; duplicate entries or
   use broad regexps instead of composing.
-- **Reload on reconnect** — existing sessions keep their profile until
-  they reconnect.
+- **No hot reload** — profiles are loaded once at startup. Edits to
+  `profiles.d/` (including revoking an agent) take effect only when the
+  server is restarted; reconnecting a client does not pick them up.
