@@ -194,7 +194,8 @@ errors and warnings at once (does not stop at the first). Exit code
 `0` = valid, `1` = fatal errors found. Checks include: YAML parse
 errors, duplicate profile names, duplicate rule keys, non-single-field
 matches, invalid tool regexps, undefined profile/default references,
-and (with `--with-plugins`) unknown plugin names.
+`config.yaml` warnings (e.g. unknown top-level keys), and (with
+`--with-plugins`) unknown plugin names.
 
 **`list`** — prints a table of defined profiles with their allow
 plugin/tool counts, deny counts, and source file.

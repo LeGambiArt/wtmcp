@@ -115,9 +115,10 @@ default directory may be missing or empty without enabling filtering.
 
 Unknown keys inside the `profiles:` section (e.g. a misspelled `dir`) are a
 startup error. Unknown top-level keys in `config.yaml` are logged as
-warnings, and the `streamable-http` transport warns when it starts with no
-profiles configured, so a misspelled `profiles:` heading does not silently
-expose every tool. `config.yaml` must contain a single YAML document: content
+warnings (and reported by `wtmcpctl profile check`), and the
+`streamable-http` transport warns when it starts with no profiles
+configured, so a misspelled `profiles:` heading does not silently expose
+every tool. `config.yaml` must contain a single YAML document: content
 after a `---` separator is a startup error, not silently ignored.
 
 ## Profile file format
@@ -348,6 +349,10 @@ wtmcpctl profile test --san-email ci-bot@example.com
 Run `wtmcpctl profile check` before deploying a new file — a single
 invalid drop-in file aborts server startup (fail-closed for
 correctness).
+
+`profile check` reports `config.yaml` warnings (such as unknown top-level
+keys) alongside the profile problems, so you don't need `--verbose` to
+see them.
 
 ## Security notes
 

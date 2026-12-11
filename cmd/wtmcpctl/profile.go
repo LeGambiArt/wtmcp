@@ -82,7 +82,14 @@ func runProfileCheck(cmd *cobra.Command, _ []string) error {
 	}
 	profilesDir := config.ResolveProfilesDir(cfg, workdir)
 
-	problems := profile.Validate(loaded, cfg.Profiles.Default)
+	// Config warnings go to the log, which wtmcpctl discards without
+	// --verbose. Report them here so e.g. a misspelled "profiles:"
+	// heading (an unknown top-level key) is not shown as "status: ok".
+	var problems []config.ProfileLoadError
+	for _, w := range cfg.Warnings {
+		problems = append(problems, config.ProfileLoadError{Message: "config: " + w})
+	}
+	problems = append(problems, profile.Validate(loaded, cfg.Profiles.Default)...)
 	// Same transport precondition the server enforces at startup. Only
 	// config.yaml is visible here, not 'wtmcp serve' flag overrides.
 	problems = append(problems, profile.ValidateTransport(loaded, cfg.Server)...)

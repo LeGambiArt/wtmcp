@@ -44,6 +44,11 @@ type Config struct {
 	Secrets        SecretsConfig   `yaml:"secrets"`
 	Server         ServerConfig    `yaml:"server"`
 	Profiles       ProfilesConfig  `yaml:"profiles"`
+
+	// Warnings collects the non-fatal problems Load found in the config
+	// file. Load also logs each one; callers that discard log output
+	// (wtmcpctl without --verbose) can report them from here instead.
+	Warnings []string `yaml:"-"`
 }
 
 // ProfilesConfig holds global profile settings from config.yaml.
@@ -409,6 +414,12 @@ func Load(configPath, workdir string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", configPath, err)
 	}
 
+	warnf := func(format string, args ...any) {
+		msg := fmt.Sprintf(format, args...)
+		cfg.Warnings = append(cfg.Warnings, msg)
+		log.Printf("WARNING: %s", msg)
+	}
+
 	var raw map[string]any
 	if err := yaml.Unmarshal(data, &raw); err == nil {
 		// The profiles section is security policy: a misspelled key
@@ -418,11 +429,13 @@ func Load(configPath, workdir string) (*Config, error) {
 		if err := checkProfilesSection(raw); err != nil {
 			return nil, fmt.Errorf("parse config %s: %w", configPath, err)
 		}
-		warnUnknownTopLevelKeys(raw, configPath)
+		for _, k := range unknownTopLevelKeys(raw) {
+			warnf("unknown top-level key %q in %s is ignored", k, configPath)
+		}
 
 		if sb, ok := raw["sandbox"].(map[string]any); ok {
 			if _, hasEnabled := sb["enabled"]; hasEnabled {
-				log.Printf("WARNING: sandbox.enabled was removed — sandbox is now always active "+
+				warnf("sandbox.enabled was removed — sandbox is now always active "+
 					"when built with libarapuca; to build without sandbox use `make nosandbox`. "+
 					"Remove the field from %s to silence this warning.", configPath)
 			}
@@ -468,7 +481,7 @@ func Load(configPath, workdir string) (*Config, error) {
 
 	if cfg.HTTP.Timeout > 0 && cfg.Plugins.ToolCallTimeout > 0 &&
 		cfg.HTTP.Timeout >= cfg.Plugins.ToolCallTimeout {
-		log.Printf("WARNING: http.timeout (%s) >= plugins.tool_call_timeout (%s); "+
+		warnf("http.timeout (%s) >= plugins.tool_call_timeout (%s); "+
 			"HTTP requests may outlive tool calls, reducing cancellation effectiveness",
 			cfg.HTTP.Timeout, cfg.Plugins.ToolCallTimeout)
 	}
@@ -477,7 +490,7 @@ func Load(configPath, workdir string) (*Config, error) {
 	// (nil → enabled) should not trigger a warning for an unset key.
 	if cfg.Security.ElicitationStrict != nil && *cfg.Security.ElicitationStrict &&
 		!cfg.Security.ElicitationEnabled() {
-		log.Printf("WARNING: security.elicitation_strict has no effect when security.elicitation is disabled")
+		warnf("security.elicitation_strict has no effect when security.elicitation is disabled")
 	}
 
 	applyWorkdirDefaults(cfg, workdir)
@@ -518,10 +531,11 @@ func configTopLevelKeys() map[string]bool {
 	return keys
 }
 
-// warnUnknownTopLevelKeys logs every top-level config.yaml key that no
-// Config field consumes, so a misspelled section (e.g. "profile:") does
-// not disappear silently. Unknown keys stay non-fatal for compatibility.
-func warnUnknownTopLevelKeys(raw map[string]any, configPath string) {
+// unknownTopLevelKeys returns, sorted, every top-level config.yaml key
+// that no Config field consumes. Load warns about each so a misspelled
+// section (e.g. "profile:") does not disappear silently. Unknown keys
+// stay non-fatal for compatibility with keys from older releases.
+func unknownTopLevelKeys(raw map[string]any) []string {
 	known := configTopLevelKeys()
 	var unknown []string
 	for k := range raw {
@@ -530,9 +544,7 @@ func warnUnknownTopLevelKeys(raw map[string]any, configPath string) {
 		}
 	}
 	sort.Strings(unknown)
-	for _, k := range unknown {
-		log.Printf("WARNING: unknown top-level key %q in %s is ignored", k, configPath)
-	}
+	return unknown
 }
 
 // CheckSingleDocument returns an error unless data holds at most one
