@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -280,6 +281,61 @@ func TestDefaultConfig(t *testing.T) {
 		if v := cfg.HTTP.RateLimit.PerDomain[domain]; v != "300/m" {
 			t.Errorf("PerDomain[%q] = %q, want %q", domain, v, "300/m")
 		}
+	}
+}
+
+// TestLoadConfigProfilesSectionStrict verifies that unknown fields in the
+// profiles section are rejected: a misspelled "dir" would otherwise leave
+// profiles.dir empty and silently disable profile filtering.
+func TestLoadConfigProfilesSectionStrict(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		yaml    string
+		wantErr bool
+	}{
+		{"valid section", "profiles:\n  dir: /etc/wtmcp/profiles.d\n  default: reader\n", false},
+		{"empty section", "profiles:\n", false},
+		{"misspelled dir", "profiles:\n  dri: /etc/wtmcp/profiles.d\n", true},
+		{"unknown field", "profiles:\n  fallback: reader\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfgFile := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(cfgFile, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(cfgFile, dir)
+			if tc.wantErr && err == nil {
+				t.Fatal("expected error for unknown profiles field")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+		})
+	}
+}
+
+// TestLoadConfigWarnsUnknownTopLevelKey verifies that a misspelled section
+// name such as "profile:" is reported rather than silently ignored.
+func TestLoadConfigWarnsUnknownTopLevelKey(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("profile:\n  dir: /x\nread_only: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	if _, err := Load(cfgFile, dir); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, `unknown top-level key "profile"`) {
+		t.Errorf("expected warning for unknown key, got log:\n%s", out)
+	}
+	if strings.Contains(out, `"read_only"`) {
+		t.Errorf("known key must not be reported, got log:\n%s", out)
 	}
 }
 
@@ -799,5 +855,62 @@ func TestExtractVarRefs(t *testing.T) {
 				t.Errorf("ExtractVarRefs(%q)[%d] = %q, want %q", tt.in, i, got[i], tt.want[i])
 			}
 		}
+	}
+}
+
+// TestLoadConfigRejectsMultiDocument verifies that config.yaml content
+// after a "---" separator is an error rather than silently dropped.
+func TestLoadConfigRejectsMultiDocument(t *testing.T) {
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr bool
+	}{
+		{"single document", "read_only: true\n", false},
+		{"leading separator", "---\nread_only: true\n", false},
+		{"empty file", "", false},
+		{"comments only", "# nothing\n", false},
+		{"profiles in second document", "read_only: true\n---\nprofiles:\n  default: ro\n", true},
+		{"trailing separator", "read_only: true\n---\n", true},
+		{"invalid second document", "read_only: true\n---\n: [\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfgFile := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(cfgFile, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(cfgFile, dir)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "multi-document") {
+					t.Fatalf("expected multi-document error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+		})
+	}
+}
+
+// TestLoadConfigCollectsWarnings verifies that Load returns its warnings
+// in Config.Warnings so callers that discard the log can report them.
+func TestLoadConfigCollectsWarnings(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("profile:\n  dir: /x\nread_only: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	cfg, err := Load(cfgFile, dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], `unknown top-level key "profile"`) {
+		t.Errorf("Warnings = %q, want one unknown-key warning", cfg.Warnings)
 	}
 }

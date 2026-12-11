@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
+	"github.com/LeGambiArt/wtmcp/internal/config"
 	"github.com/LeGambiArt/wtmcp/internal/stats"
 )
 
@@ -531,6 +532,11 @@ func updateStatsConfig(configPath, key string, value any) error {
 
 	var doc map[string]any
 	if len(data) > 0 {
+		// Refuse multi-document files: only the first document would be
+		// written back, deleting everything after the "---".
+		if err := config.CheckSingleDocument(data); err != nil {
+			return fmt.Errorf("parse config: %w", err)
+		}
 		if err := yaml.Unmarshal(data, &doc); err != nil {
 			return fmt.Errorf("parse config: %w", err)
 		}

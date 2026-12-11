@@ -3,11 +3,16 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -38,6 +43,19 @@ type Config struct {
 	Providers      ProvidersConfig `yaml:"providers"`
 	Secrets        SecretsConfig   `yaml:"secrets"`
 	Server         ServerConfig    `yaml:"server"`
+	Profiles       ProfilesConfig  `yaml:"profiles"`
+
+	// Warnings collects the non-fatal problems Load found in the config
+	// file. Load also logs each one; callers that discard log output
+	// (wtmcpctl without --verbose) can report them from here instead.
+	Warnings []string `yaml:"-"`
+}
+
+// ProfilesConfig holds global profile settings from config.yaml.
+// Profile definitions and rules are loaded from profiles.d/*.yaml.
+type ProfilesConfig struct {
+	Dir     string `yaml:"dir"`     // override profiles.d directory
+	Default string `yaml:"default"` // fallback profile name
 }
 
 // HTTPConfig controls the HTTP proxy behavior.
@@ -232,9 +250,26 @@ const (
 
 // ServerConfig controls the MCP transport layer.
 type ServerConfig struct {
-	Transport string `yaml:"transport"`
-	Host      string `yaml:"host"`
-	Port      int    `yaml:"port"`
+	Transport string           `yaml:"transport"`
+	Host      string           `yaml:"host"`
+	Port      int              `yaml:"port"`
+	TLS       *ServerTLSConfig `yaml:"tls"`
+}
+
+// Client authentication modes for ServerTLSConfig.ClientAuth.
+const (
+	ClientAuthRequire = "require"
+	ClientAuthRequest = "request"
+	ClientAuthNone    = "none"
+)
+
+// ServerTLSConfig configures TLS (and optional mTLS client auth) for
+// the streamable-http transport.
+type ServerTLSConfig struct {
+	CertFile   string `yaml:"cert_file"`
+	KeyFile    string `yaml:"key_file"`
+	CAFile     string `yaml:"ca_file"`
+	ClientAuth string `yaml:"client_auth"` // require, request, none
 }
 
 // Validate checks that ServerConfig fields are within valid ranges.
@@ -247,6 +282,38 @@ func (s *ServerConfig) Validate() error {
 	}
 	if s.Transport == TransportStreamableHTTP && s.Host == "" {
 		return fmt.Errorf("server.host must not be empty when transport is %s", TransportStreamableHTTP)
+	}
+	if s.TLS != nil {
+		if err := s.TLS.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Validate checks that ServerTLSConfig fields are internally consistent.
+func (t *ServerTLSConfig) Validate() error {
+	if (t.CertFile == "") != (t.KeyFile == "") {
+		return fmt.Errorf("server.tls: cert_file and key_file must both be set")
+	}
+	switch t.ClientAuth {
+	case "", ClientAuthNone, ClientAuthRequest, ClientAuthRequire:
+	default:
+		return fmt.Errorf("server.tls.client_auth must be one of %q, %q, %q, got %q",
+			ClientAuthRequire, ClientAuthRequest, ClientAuthNone, t.ClientAuth)
+	}
+	if t.ClientAuth == ClientAuthRequire || t.ClientAuth == ClientAuthRequest {
+		if t.CAFile == "" {
+			return fmt.Errorf("server.tls.ca_file is required when client_auth is %q", t.ClientAuth)
+		}
+		// Client authentication is only exercised over TLS. Without a
+		// server cert the transport silently serves plaintext HTTP
+		// (see transport.listenHTTP), so client certs are never
+		// requested or verified — a fail-open trap. Require the cert so
+		// the misconfiguration fails at startup instead.
+		if t.CertFile == "" {
+			return fmt.Errorf("server.tls.cert_file and key_file are required when client_auth is %q", t.ClientAuth)
+		}
 	}
 	return nil
 }
@@ -336,15 +403,39 @@ func Load(configPath, workdir string) (*Config, error) {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
 
+	// config.yaml must hold exactly one YAML document. yaml.Unmarshal
+	// reads only the first one, so a section placed after a "---"
+	// separator (e.g. profiles:) would vanish without any error, and a
+	// wtmcpctl config rewrite would then delete it from the file.
+	if err := CheckSingleDocument(data); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", configPath, err)
+	}
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", configPath, err)
 	}
 
+	warnf := func(format string, args ...any) {
+		msg := fmt.Sprintf(format, args...)
+		cfg.Warnings = append(cfg.Warnings, msg)
+		log.Printf("WARNING: %s", msg)
+	}
+
 	var raw map[string]any
 	if err := yaml.Unmarshal(data, &raw); err == nil {
+		// The profiles section is security policy: a misspelled key
+		// (e.g. "dri:") would leave profiles.dir empty and silently fall
+		// back to the optional default directory, turning filtering and
+		// the client_auth requirement off. Reject unknown fields there.
+		if err := checkProfilesSection(raw); err != nil {
+			return nil, fmt.Errorf("parse config %s: %w", configPath, err)
+		}
+		for _, k := range unknownTopLevelKeys(raw) {
+			warnf("unknown top-level key %q in %s is ignored", k, configPath)
+		}
+
 		if sb, ok := raw["sandbox"].(map[string]any); ok {
 			if _, hasEnabled := sb["enabled"]; hasEnabled {
-				log.Printf("WARNING: sandbox.enabled was removed — sandbox is now always active "+
+				warnf("sandbox.enabled was removed — sandbox is now always active "+
 					"when built with libarapuca; to build without sandbox use `make nosandbox`. "+
 					"Remove the field from %s to silence this warning.", configPath)
 			}
@@ -390,7 +481,7 @@ func Load(configPath, workdir string) (*Config, error) {
 
 	if cfg.HTTP.Timeout > 0 && cfg.Plugins.ToolCallTimeout > 0 &&
 		cfg.HTTP.Timeout >= cfg.Plugins.ToolCallTimeout {
-		log.Printf("WARNING: http.timeout (%s) >= plugins.tool_call_timeout (%s); "+
+		warnf("http.timeout (%s) >= plugins.tool_call_timeout (%s); "+
 			"HTTP requests may outlive tool calls, reducing cancellation effectiveness",
 			cfg.HTTP.Timeout, cfg.Plugins.ToolCallTimeout)
 	}
@@ -399,11 +490,93 @@ func Load(configPath, workdir string) (*Config, error) {
 	// (nil → enabled) should not trigger a warning for an unset key.
 	if cfg.Security.ElicitationStrict != nil && *cfg.Security.ElicitationStrict &&
 		!cfg.Security.ElicitationEnabled() {
-		log.Printf("WARNING: security.elicitation_strict has no effect when security.elicitation is disabled")
+		warnf("security.elicitation_strict has no effect when security.elicitation is disabled")
 	}
 
 	applyWorkdirDefaults(cfg, workdir)
 	return cfg, nil
+}
+
+// checkProfilesSection strictly re-decodes the profiles section of a
+// parsed config.yaml, rejecting unknown fields. The rest of config.yaml
+// stays lenient so stale keys from older releases do not break startup.
+func checkProfilesSection(raw map[string]any) error {
+	section, ok := raw["profiles"]
+	if !ok || section == nil {
+		return nil
+	}
+	b, err := yaml.Marshal(section)
+	if err != nil {
+		return fmt.Errorf("profiles: %w", err)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	var p ProfilesConfig
+	if err := dec.Decode(&p); err != nil {
+		return fmt.Errorf("profiles: %w", err)
+	}
+	return nil
+}
+
+// configTopLevelKeys returns the YAML keys of the top-level Config fields.
+func configTopLevelKeys() map[string]bool {
+	keys := make(map[string]bool)
+	t := reflect.TypeFor[Config]()
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("yaml"), ",")
+		if name != "" && name != "-" {
+			keys[name] = true
+		}
+	}
+	return keys
+}
+
+// unknownTopLevelKeys returns, sorted, every top-level config.yaml key
+// that no Config field consumes. Load warns about each so a misspelled
+// section (e.g. "profile:") does not disappear silently. Unknown keys
+// stay non-fatal for compatibility with keys from older releases.
+func unknownTopLevelKeys(raw map[string]any) []string {
+	known := configTopLevelKeys()
+	var unknown []string
+	for k := range raw {
+		if !known[k] {
+			unknown = append(unknown, k)
+		}
+	}
+	sort.Strings(unknown)
+	return unknown
+}
+
+// CheckSingleDocument returns an error unless data holds at most one
+// YAML document. yaml.Unmarshal and a single Decode read only the first
+// document and silently drop the rest. A trailing "---" also counts as a
+// second (empty) document. A leading "---" before the only document is
+// fine.
+func CheckSingleDocument(data []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var first yaml.Node
+	if err := dec.Decode(&first); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	return requireNoMoreDocuments(dec)
+}
+
+// requireNoMoreDocuments returns an error if dec has another document
+// after the one already decoded. Decoding into a yaml.Node detects the
+// document without validating its content, so the error names the real
+// problem rather than a field inside the dropped document.
+func requireNoMoreDocuments(dec *yaml.Decoder) error {
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return fmt.Errorf("multi-document YAML: second document: %w", err)
+		}
+		return errors.New("multi-document YAML: only one document per file")
+	}
+	return nil
 }
 
 // applyWorkdirDefaults fills in paths that weren't set in the config
