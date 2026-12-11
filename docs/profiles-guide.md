@@ -117,7 +117,8 @@ Unknown keys inside the `profiles:` section (e.g. a misspelled `dir`) are a
 startup error. Unknown top-level keys in `config.yaml` are logged as
 warnings, and the `streamable-http` transport warns when it starts with no
 profiles configured, so a misspelled `profiles:` heading does not silently
-expose every tool.
+expose every tool. `config.yaml` must contain a single YAML document: content
+after a `---` separator is a startup error, not silently ignored.
 
 ## Profile file format
 

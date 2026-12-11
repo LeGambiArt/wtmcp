@@ -856,3 +856,40 @@ func TestExtractVarRefs(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadConfigRejectsMultiDocument verifies that config.yaml content
+// after a "---" separator is an error rather than silently dropped.
+func TestLoadConfigRejectsMultiDocument(t *testing.T) {
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr bool
+	}{
+		{"single document", "read_only: true\n", false},
+		{"leading separator", "---\nread_only: true\n", false},
+		{"empty file", "", false},
+		{"comments only", "# nothing\n", false},
+		{"profiles in second document", "read_only: true\n---\nprofiles:\n  default: ro\n", true},
+		{"trailing separator", "read_only: true\n---\n", true},
+		{"invalid second document", "read_only: true\n---\n: [\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfgFile := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(cfgFile, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(cfgFile, dir)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "multi-document") {
+					t.Fatalf("expected multi-document error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+		})
+	}
+}

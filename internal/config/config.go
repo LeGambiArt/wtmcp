@@ -4,7 +4,9 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"os"
@@ -396,6 +398,13 @@ func Load(configPath, workdir string) (*Config, error) {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
 
+	// config.yaml must hold exactly one YAML document. yaml.Unmarshal
+	// reads only the first one, so a section placed after a "---"
+	// separator (e.g. profiles:) would vanish without any error, and a
+	// wtmcpctl config rewrite would then delete it from the file.
+	if err := CheckSingleDocument(data); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", configPath, err)
+	}
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", configPath, err)
 	}
@@ -524,6 +533,38 @@ func warnUnknownTopLevelKeys(raw map[string]any, configPath string) {
 	for _, k := range unknown {
 		log.Printf("WARNING: unknown top-level key %q in %s is ignored", k, configPath)
 	}
+}
+
+// CheckSingleDocument returns an error unless data holds at most one
+// YAML document. yaml.Unmarshal and a single Decode read only the first
+// document and silently drop the rest. A trailing "---" also counts as a
+// second (empty) document. A leading "---" before the only document is
+// fine.
+func CheckSingleDocument(data []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var first yaml.Node
+	if err := dec.Decode(&first); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	return requireNoMoreDocuments(dec)
+}
+
+// requireNoMoreDocuments returns an error if dec has another document
+// after the one already decoded. Decoding into a yaml.Node detects the
+// document without validating its content, so the error names the real
+// problem rather than a field inside the dropped document.
+func requireNoMoreDocuments(dec *yaml.Decoder) error {
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return fmt.Errorf("multi-document YAML: second document: %w", err)
+		}
+		return errors.New("multi-document YAML: only one document per file")
+	}
+	return nil
 }
 
 // applyWorkdirDefaults fills in paths that weren't set in the config
