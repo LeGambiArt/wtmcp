@@ -28,14 +28,14 @@ func captureStdout(t *testing.T, fn func()) string {
 	return <-done
 }
 
-// useCtlWorkdir points discovery at workdir for the duration of the
-// test and drops any cached discovery result.
-func useCtlWorkdir(t *testing.T, workdir string) {
+// useCtlWorkdir points discovery at workdir (and configPath, if set) for
+// the duration of the test and drops any cached discovery result.
+func useCtlWorkdir(t *testing.T, workdir, configPath string) {
 	t.Helper()
-	oldWorkdir, oldResult := globalWorkdir, discoveryResult
-	globalWorkdir, discoveryResult = workdir, nil
+	oldWorkdir, oldConfig, oldResult := globalWorkdir, globalConfigPath, discoveryResult
+	globalWorkdir, globalConfigPath, discoveryResult = workdir, configPath, nil
 	t.Cleanup(func() {
-		globalWorkdir, discoveryResult = oldWorkdir, oldResult
+		globalWorkdir, globalConfigPath, discoveryResult = oldWorkdir, oldConfig, oldResult
 	})
 }
 
@@ -52,7 +52,7 @@ func writeTestFile(t *testing.T, path, content string) {
 func TestProfileCheckReportsConfigWarnings(t *testing.T) {
 	wd := t.TempDir()
 	writeTestFile(t, filepath.Join(wd, "config.yaml"), "profile:\n  dir: /etc/wtmcp/profiles.d\n")
-	useCtlWorkdir(t, wd)
+	useCtlWorkdir(t, wd, "")
 
 	var runErr error
 	out := captureStdout(t, func() { runErr = runProfileCheck(profileCheckCmd, nil) })
@@ -64,6 +64,30 @@ func TestProfileCheckReportsConfigWarnings(t *testing.T) {
 	}
 	if strings.Contains(out, "status: ok") {
 		t.Errorf("report must not say ok when config has warnings:\n%s", out)
+	}
+}
+
+// TestProfileCheckConfigFlag verifies that --config selects the config
+// file the check reads, as 'wtmcp serve --config' does.
+func TestProfileCheckConfigFlag(t *testing.T) {
+	wd := t.TempDir()
+	writeTestFile(t, filepath.Join(wd, "config.yaml"), "read_only: true\n")
+	alt := filepath.Join(wd, "alt.yaml")
+	writeTestFile(t, alt, "profile:\n  default: x\n")
+
+	useCtlWorkdir(t, wd, "")
+	out := captureStdout(t, func() { _ = runProfileCheck(profileCheckCmd, nil) })
+	if !strings.Contains(out, "status: ok") {
+		t.Fatalf("workdir config.yaml should check clean:\n%s", out)
+	}
+
+	useCtlWorkdir(t, wd, alt)
+	out = captureStdout(t, func() { _ = runProfileCheck(profileCheckCmd, nil) })
+	if !strings.Contains(out, "config file: "+alt) {
+		t.Errorf("report should name the --config file:\n%s", out)
+	}
+	if !strings.Contains(out, `unknown top-level key "profile"`) {
+		t.Errorf("--config file was not the one checked:\n%s", out)
 	}
 }
 

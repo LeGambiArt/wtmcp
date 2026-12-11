@@ -108,6 +108,11 @@ func updateConfigStringList(configPath, section, key string, values []string) er
 // globalWorkdir is set by the --workdir flag and used for plugin discovery.
 var globalWorkdir string
 
+// globalConfigPath overrides {workdir}/config.yaml for discovery. Only
+// the profile commands expose it (--config), matching 'wtmcp serve
+// --config'; the config-rewriting commands always edit the workdir file.
+var globalConfigPath string
+
 // globalVerbose controls whether discovery/diagnostic log output is shown.
 var globalVerbose bool
 
@@ -126,6 +131,7 @@ func getDiscoveryResult() (*plugin.DiscoveryResult, error) {
 	}
 
 	result, err := plugin.Discover(plugin.DiscoveryOptions{
+		ConfigPath:      globalConfigPath,
 		WorkdirOverride: globalWorkdir,
 	})
 	if err != nil {
