@@ -7,6 +7,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/LeGambiArt/wtmcp/internal/config"
 	"github.com/LeGambiArt/wtmcp/internal/plugin"
 )
 
@@ -58,6 +59,11 @@ func updateConfigStringList(configPath, section, key string, values []string) er
 
 	var doc map[string]any
 	if len(data) > 0 {
+		// Refuse multi-document files: only the first document would be
+		// written back, deleting everything after the "---".
+		if err := config.CheckSingleDocument(data); err != nil {
+			return fmt.Errorf("parse config: %w", err)
+		}
 		if err := yaml.Unmarshal(data, &doc); err != nil {
 			return fmt.Errorf("parse config: %w", err)
 		}
@@ -152,6 +158,11 @@ func updateConfigBool(configPath, section, key string, val *bool) error {
 
 	var doc map[string]any
 	if len(data) > 0 {
+		// Refuse multi-document files: only the first document would be
+		// written back, deleting everything after the "---".
+		if err := config.CheckSingleDocument(data); err != nil {
+			return fmt.Errorf("parse config: %w", err)
+		}
 		if err := yaml.Unmarshal(data, &doc); err != nil {
 			return fmt.Errorf("parse config: %w", err)
 		}
