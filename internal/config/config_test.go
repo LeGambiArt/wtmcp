@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -891,5 +892,25 @@ func TestLoadConfigRejectsMultiDocument(t *testing.T) {
 				t.Fatalf("Load: %v", err)
 			}
 		})
+	}
+}
+
+// TestLoadConfigCollectsWarnings verifies that Load returns its warnings
+// in Config.Warnings so callers that discard the log can report them.
+func TestLoadConfigCollectsWarnings(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("profile:\n  dir: /x\nread_only: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	cfg, err := Load(cfgFile, dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], `unknown top-level key "profile"`) {
+		t.Errorf("Warnings = %q, want one unknown-key warning", cfg.Warnings)
 	}
 }
