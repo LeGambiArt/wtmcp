@@ -47,6 +47,11 @@ var profileTestCmd = &cobra.Command{
 }
 
 func init() {
+	profileCmd.PersistentFlags().StringVar(&globalConfigPath, "config", "",
+		"Config file path, as passed to 'wtmcp serve --config' (default: {workdir}/config.yaml)")
+	if err := profileCmd.MarkPersistentFlagFilename("config", "yaml", "yml"); err != nil {
+		panic(err)
+	}
 	profileCheckCmd.Flags().Bool("with-plugins", false,
 		"Also validate plugin name references against discovered plugins")
 	profileTestCmd.Flags().String("cn", "", "Common Name to test")
@@ -91,7 +96,7 @@ func runProfileCheck(cmd *cobra.Command, _ []string) error {
 	}
 	problems = append(problems, profile.Validate(loaded, cfg.Profiles.Default)...)
 	// Same transport precondition the server enforces at startup. Only
-	// config.yaml is visible here, not 'wtmcp serve' flag overrides.
+	// the config file is visible here, not 'wtmcp serve' flag overrides.
 	problems = append(problems, profile.ValidateTransport(loaded, cfg.Server)...)
 
 	if withPlugins, _ := cmd.Flags().GetBool("with-plugins"); withPlugins {
@@ -102,6 +107,9 @@ func runProfileCheck(cmd *cobra.Command, _ []string) error {
 		problems = append(problems, profile.ValidatePluginRefs(loaded, result.Manager)...)
 	}
 
+	if result, derr := getDiscoveryResult(); derr == nil {
+		fmt.Printf("config file: %s\n", result.ConfigPath)
+	}
 	printProfileCheckReport(profilesDir, cfg.Profiles.Default, loaded, problems)
 
 	if config.HasFatal(problems) {

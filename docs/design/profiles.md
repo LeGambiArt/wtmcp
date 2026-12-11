@@ -678,7 +678,10 @@ validation is restrictive:
 in `profileTransportOptions` (`cmd/wtmcp/profiles.go`) rather than in
 `config.Validate`, because it must see the *effective* transport after CLI
 flag overrides (`--transport`) are applied. It fires only when the
-resolver is `Configured()`.
+resolver is `Configured()`. `wtmcpctl profile check` runs the same check
+(`profile.CheckTransport`) against the config file it reads, which can be
+selected with `--config` to match `wtmcp serve --config`; it cannot see
+serve-time flag overrides.
 
 Independently, `ServerTLSConfig.Validate` enforces internal consistency of
 the TLS block itself (transport-agnostic), added beyond the original

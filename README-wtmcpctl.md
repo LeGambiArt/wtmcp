@@ -187,6 +187,7 @@ wtmcpctl profile check                 # Validate profiles.d/
 wtmcpctl profile check --with-plugins  # Also check plugin name references
 wtmcpctl profile list                  # List defined profiles
 wtmcpctl profile test --cn <name>      # Test which profile an identity matches
+wtmcpctl profile check --config alt.yaml  # Use the config 'wtmcp serve --config' uses
 ```
 
 **`check`** — loads every `profiles.d/*.yaml` file and reports all
@@ -194,8 +195,10 @@ errors and warnings at once (does not stop at the first). Exit code
 `0` = valid, `1` = fatal errors found. Checks include: YAML parse
 errors, duplicate profile names, duplicate rule keys, non-single-field
 matches, invalid tool regexps, undefined profile/default references,
-`config.yaml` warnings (e.g. unknown top-level keys), and (with
-`--with-plugins`) unknown plugin names.
+the `client_auth: require` rule for the transport set in the config
+file, `config.yaml` warnings (e.g. unknown top-level keys), and (with
+`--with-plugins`) unknown plugin names. Transport overrides passed as
+`wtmcp serve` flags are not visible to the check.
 
 **`list`** — prints a table of defined profiles with their allow
 plugin/tool counts, deny counts, and source file.
@@ -208,6 +211,7 @@ discovered plugins to enumerate tools).
 
 | Flag | Command | Description |
 |---|---|---|
+| `--config` | check, list, test | Config file to read (default: `{workdir}/config.yaml`), as passed to `wtmcp serve --config` |
 | `--with-plugins` | check | Validate plugin name references against discovered plugins |
 | `--cn` | test | Common Name to test |
 | `--san-uri` | test | SAN URI to test |

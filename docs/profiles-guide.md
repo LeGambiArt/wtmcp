@@ -337,6 +337,10 @@ full command reference.
 wtmcpctl profile check
 wtmcpctl profile check --with-plugins
 
+# Check the same config file the server uses when it runs with
+# 'wtmcp serve --config' (works for list and test too).
+wtmcpctl profile check --config /etc/wtmcp/config.yaml
+
 # List defined profiles with a summary of their allow/deny rules.
 wtmcpctl profile list
 
@@ -352,7 +356,11 @@ correctness).
 
 `profile check` reports `config.yaml` warnings (such as unknown top-level
 keys) alongside the profile problems, so you don't need `--verbose` to
-see them.
+see them. It also checks the `client_auth: require` rule against the
+transport set in the config file. It reads only the config file, so a
+transport set with a `wtmcp serve` flag (e.g. `--transport`) is not
+checked; the server still enforces the rule at startup. `wtmcp check`
+does not validate profiles; use `wtmcpctl profile check`.
 
 ## Security notes
 
