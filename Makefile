@@ -90,7 +90,7 @@ $(ARAPUCA_STAMP): third_party/arapuca/Cargo.toml $(wildcard third_party/arapuca/
 	# __LLVM,__cmdline on Mach-O, .llvmbc and .llvmcmd on ELF.
 	# Temporary: goes away with the submodule bump to an arapuca release
 	# that strips in 'make package' itself.
-	ro="$$(rustc --print sysroot)/lib/rustlib/$$(rustc -vV | awk '/^host:/{print $$2}')/bin/rust-objcopy"; \
+	ro="/usr/bin/objcopy"; \
 	test -x "$$ro" || { echo "ERROR: rust-objcopy not found at $$ro"; exit 1; }; \
 	if [ "$$(uname -s)" = Darwin ]; then \
 	    secs="--remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline"; \

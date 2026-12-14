@@ -765,7 +765,7 @@ func (m *Manager) preparePlugin(ctx context.Context, name string) (*Handle, erro
 	case m.isKerberosAuth(manifest):
 		spn := config.ResolveVars(manifest.Services.Auth.SPN, vars)
 		proactive := manifest.Services.Auth.SPNEGOProactive == nil || *manifest.Services.Auth.SPNEGOProactive
-		client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout)
+		client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout, manifest.Services.Auth.KeepTokenOnRedirect != nil && *manifest.Services.Auth.KeepTokenOnRedirect)
 		if err != nil {
 			return nil, fmt.Errorf("[%s] create kerberos client: %w", name, err)
 		}
@@ -787,7 +787,7 @@ func (m *Manager) preparePlugin(ctx context.Context, name string) (*Handle, erro
 		if kp, ok := pa.Provider.(*auth.KerberosProvider); ok {
 			spn := kp.SPN()
 			proactive := manifest.Services.Auth.SPNEGOProactive == nil || *manifest.Services.Auth.SPNEGOProactive
-			client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout)
+			client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout, manifest.Services.Auth.KeepTokenOnRedirect != nil && *manifest.Services.Auth.KeepTokenOnRedirect)
 			if err != nil {
 				return nil, fmt.Errorf("[%s] create kerberos client: %w", name, err)
 			}
@@ -823,7 +823,7 @@ func (m *Manager) preparePlugin(ctx context.Context, name string) (*Handle, erro
 		if kp, ok := pa.Provider.(*auth.KerberosProvider); ok {
 			spn := kp.SPN()
 			proactive := manifest.Services.Auth.SPNEGOProactive == nil || *manifest.Services.Auth.SPNEGOProactive
-			client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout)
+			client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout, manifest.Services.Auth.KeepTokenOnRedirect != nil && *manifest.Services.Auth.KeepTokenOnRedirect)
 			if err != nil {
 				return nil, fmt.Errorf("[%s] create kerberos client: %w", name, err)
 			}

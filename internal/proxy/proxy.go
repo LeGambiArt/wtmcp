@@ -279,7 +279,7 @@ func (p *Proxy) UnregisterPlugin(name string) {
 // When proactive is false, SPNEGO tokens are only sent after a 401
 // challenge (reactive-only mode). The TLS config enables custom CA
 // certs alongside Kerberos auth.
-func NewKerberosClient(spn string, proactive bool, allowPrivateIPs bool, tlsCfg TLSConfig, timeout time.Duration) (*http.Client, error) {
+func NewKerberosClient(spn string, proactive bool, allowPrivateIPs bool, tlsCfg TLSConfig, timeout time.Duration, keepTokenOnRedirect bool) (*http.Client, error) {
 	transport, err := SafeTransportWithTLS(allowPrivateIPs, tlsCfg)
 	if err != nil {
 		return nil, fmt.Errorf("create TLS transport: %w", err)
@@ -287,7 +287,7 @@ func NewKerberosClient(spn string, proactive bool, allowPrivateIPs bool, tlsCfg 
 	jar, _ := cookiejar.New(nil) // cookiejar.New only errors with non-nil options
 	return &http.Client{
 		Jar:           jar,
-		Transport:     kerberos.NewSPNEGORoundTripper(spn, transport, 0, proactive),
+		Transport:     kerberos.NewSPNEGORoundTripper(spn, transport, 0, proactive).WithKeepTokenOnRedirectWhen(keepTokenOnRedirect),
 		Timeout:       timeout,
 		CheckRedirect: StripAuthOnCrossDomainRedirect,
 	}, nil

@@ -125,13 +125,14 @@ func (t *Transport) ToolContext(parentID string) (context.Context, bool) {
 	}
 
 	// Backward compat: empty parent_id with exactly one active call.
-	// Restricted to read-only access — write operations must use
-	// explicit parent_id. Deprecated: plugins should propagate the
-	// tool call ID.
+	// The stored context's access level is preserved: the only single
+	// context during plugin init is the init lifecycle context, and
+	// SAML/Keycloak login flows POST forms at init (e.g. redhat_rewards).
+	// Deprecated: plugins should propagate the tool call ID.
 	if len(t.toolCtxs) == 1 {
 		for _, p := range t.toolCtxs {
-			log.Printf("WARNING: service request with empty parent_id — using legacy single-call fallback (deprecated, read-only)")
-			return proxy.WithToolAccess(*p, "read"), true
+			log.Printf("service request with empty parent_id — using legacy single-call fallback (deprecated)")
+			return *p, true
 		}
 	}
 	return context.Background(), false
