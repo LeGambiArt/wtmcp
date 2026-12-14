@@ -206,6 +206,7 @@ type AuthServiceConfig struct {
 	Password        string                       `yaml:"password"`
 	SPN             string                       `yaml:"spn"`
 	SPNEGOProactive *bool                        `yaml:"spnego_proactive"`
+	KeepTokenOnRedirect *bool                   `yaml:"keep_token_on_redirect"`
 	SAMLInit        string                       `yaml:"saml_init"`
 	Scopes          []string                     `yaml:"scopes"`
 	CredentialsFile string                       `yaml:"credentials_file"`
@@ -471,6 +472,7 @@ func cloneTools(tools []ToolDef) []ToolDef {
 
 func cloneAuthServiceConfig(a AuthServiceConfig) AuthServiceConfig {
 	a.SPNEGOProactive = cloneBoolPtr(a.SPNEGOProactive)
+	a.KeepTokenOnRedirect = cloneBoolPtr(a.KeepTokenOnRedirect)
 	a.Scopes = slices.Clone(a.Scopes)
 	a.VariantOrder = slices.Clone(a.VariantOrder)
 	if a.Variants != nil {
