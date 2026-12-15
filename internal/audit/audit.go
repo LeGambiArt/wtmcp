@@ -27,6 +27,13 @@ func WithCorrelationID(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ctxKey{}, id)
 }
 
+// WithExistingCorrelationID returns a new context carrying the given
+// correlation ID, linking events across multiple requests (for example
+// the rounds of a multi round-trip tool call).
+func WithExistingCorrelationID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, ctxKey{}, id)
+}
+
 // CorrelationID extracts the correlation ID from context, or empty string.
 func CorrelationID(ctx context.Context) string {
 	id, _ := ctx.Value(ctxKey{}).(string)
@@ -130,6 +137,35 @@ func (l *Logger) ToolCall(ctx context.Context, plugin, tool string, params json.
 		return
 	}
 
+	attrs := l.toolCallAttrs(ctx, plugin, tool, params, duration)
+
+	if errMsg != "" {
+		if l.fullParams {
+			attrs = append(attrs, slog.String("error", truncate(l.scrubber.ScrubString(errMsg), l.maxErrLen)))
+		} else {
+			attrs = append(attrs, slog.String("error", "[redacted]"))
+		}
+		attrs = append(attrs, slog.Bool("is_error", true))
+	}
+
+	l.log(ctx, attrs)
+}
+
+// ToolCallInputRequired logs a tool call round that did not execute
+// because the server asked the client for more input (for example a
+// write confirmation). The client is expected to retry the call.
+func (l *Logger) ToolCallInputRequired(ctx context.Context, plugin, tool string, params json.RawMessage, duration time.Duration) {
+	if l == nil || !l.configured {
+		return
+	}
+
+	attrs := l.toolCallAttrs(ctx, plugin, tool, params, duration)
+	attrs = append(attrs, slog.String("result_type", "input_required"))
+
+	l.log(ctx, attrs)
+}
+
+func (l *Logger) toolCallAttrs(ctx context.Context, plugin, tool string, params json.RawMessage, duration time.Duration) []slog.Attr {
 	attrs := []slog.Attr{
 		slog.String("event", "tool_call"),
 		slog.String("correlation_id", CorrelationID(ctx)),
@@ -147,16 +183,7 @@ func (l *Logger) ToolCall(ctx context.Context, plugin, tool string, params json.
 		}
 	}
 
-	if errMsg != "" {
-		if l.fullParams {
-			attrs = append(attrs, slog.String("error", truncate(l.scrubber.ScrubString(errMsg), l.maxErrLen)))
-		} else {
-			attrs = append(attrs, slog.String("error", "[redacted]"))
-		}
-		attrs = append(attrs, slog.Bool("is_error", true))
-	}
-
-	l.log(ctx, attrs)
+	return attrs
 }
 
 // Elicitation logs a user confirmation prompt event.

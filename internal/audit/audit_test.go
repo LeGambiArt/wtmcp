@@ -681,6 +681,36 @@ func TestToolCall_DefaultErrorRedacted(t *testing.T) {
 	}
 }
 
+func TestToolCallInputRequired(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "audit.log")
+	logger, err := New(Config{LogFile: logFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := WithExistingCorrelationID(context.Background(), "round-trip-id")
+	logger.ToolCallInputRequired(ctx, "gmail", "send_message", json.RawMessage(`{"to":"a@b.c"}`), time.Millisecond)
+	_ = logger.Close()
+
+	data, err := os.ReadFile(logFile) //nolint:gosec // test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record["event"] != "tool_call" || record["result_type"] != "input_required" {
+		t.Errorf("expected tool_call marked input_required, got %v", record)
+	}
+	if record["correlation_id"] != "round-trip-id" {
+		t.Errorf("expected existing correlation id, got %v", record["correlation_id"])
+	}
+	if _, ok := record["is_error"]; ok {
+		t.Errorf("pending round is not an error, got %v", record)
+	}
+}
+
 func TestSummarizeParams(t *testing.T) {
 	tests := []struct {
 		name  string

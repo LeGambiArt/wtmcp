@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 
+	"github.com/LeGambiArt/wtmcp/internal/audit"
 	"github.com/LeGambiArt/wtmcp/internal/config"
 	"github.com/LeGambiArt/wtmcp/internal/plugin"
 	"github.com/LeGambiArt/wtmcp/internal/ratelimit"
@@ -767,5 +771,458 @@ func TestElicitation_StrictAllowsReadTools(t *testing.T) {
 	}
 	if strings.Contains(text, "elicitation") {
 		t.Errorf("read tools should not be affected by strict mode, got: %s", text)
+	}
+}
+
+// --- multi round-trip (2026-07-28) confirmation tests ---
+
+var modernElicitCaps = map[string]any{"elicitation": map[string]any{}}
+
+var modernTools = []plugin.ToolDef{
+	{Name: "test_write", Description: "A write tool", Access: "write"},
+	{Name: "test_write_other", Description: "Another write tool", Access: "write"},
+	{Name: "test_read", Description: "A read tool", Access: "read"},
+}
+
+func modernTestServer(t *testing.T, strict bool, auditor *audit.Logger) *mcpserver.MCPServer {
+	t.Helper()
+	mgr := plugin.NewManagerForTest()
+	mgr.SetManifest("test-plugin", &plugin.Manifest{
+		Name:      "test-plugin",
+		Execution: "oneshot",
+		Tools:     modernTools,
+	})
+	mgr.SetHandle("test-plugin")
+
+	cfg := config.DefaultConfig()
+	elicitation := true
+	cfg.Security.Elicitation = &elicitation
+	cfg.Security.ElicitationStrict = &strict
+
+	rl, _ := ratelimit.New("1000/m", nil, "10000/m")
+	index := NewToolIndex(mgr, false)
+	srv, _ := New("test", mgr, cfg, index, nil, auditor, rl, nil, true)
+	return srv
+}
+
+type modernCall struct {
+	args      map[string]any
+	caps      map[string]any
+	state     string
+	responses map[string]any
+}
+
+type modernToolResult struct {
+	ResultType    string                      `json:"resultType"`
+	RequestState  string                      `json:"requestState"`
+	InputRequests map[string]mcp.InputRequest `json:"inputRequests"`
+	Content       []struct {
+		Text string `json:"text"`
+	} `json:"content"`
+	IsError bool `json:"isError"`
+}
+
+func (r modernToolResult) text() string {
+	if len(r.Content) == 0 {
+		return ""
+	}
+	return r.Content[0].Text
+}
+
+func (r modernToolResult) needsInput() bool {
+	return r.ResultType == string(mcp.ResultTypeInputRequired)
+}
+
+// callModernTool drives a tools/call through the real server handler as
+// a 2026-07-28 client would, with per-request _meta capabilities.
+func callModernTool(t *testing.T, srv *mcpserver.MCPServer, name string, c modernCall) modernToolResult {
+	t.Helper()
+	if c.args == nil {
+		c.args = map[string]any{}
+	}
+	params := map[string]any{
+		"name":      name,
+		"arguments": c.args,
+		"_meta": map[string]any{
+			mcp.MetaKeyProtocolVersion:    mcp.ProtocolVersion20260728,
+			mcp.MetaKeyClientCapabilities: c.caps,
+		},
+	}
+	if c.state != "" {
+		params["requestState"] = c.state
+	}
+	if c.responses != nil {
+		params["inputResponses"] = c.responses
+	}
+	msg, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  params,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := srv.WithContext(context.Background(), &mockPlainSession{})
+	resp, ok := srv.HandleMessage(ctx, msg).(mcp.JSONRPCResponse)
+	if !ok {
+		t.Fatalf("expected JSON-RPC response, got %#v", srv.HandleMessage(ctx, msg))
+	}
+	data, err := json.Marshal(resp.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result modernToolResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatalf("decode tool result %s: %v", data, err)
+	}
+	return result
+}
+
+func confirmAnswer(action mcp.ElicitationResponseAction) map[string]any {
+	return map[string]any{writeElicitID: map[string]any{"action": action}}
+}
+
+// requireInputRequired asserts the call was held for confirmation and
+// returns the issued request state.
+func requireInputRequired(t *testing.T, result modernToolResult) string {
+	t.Helper()
+	if !result.needsInput() {
+		t.Fatalf("expected input_required, got resultType=%q text=%q", result.ResultType, result.text())
+	}
+	req, ok := result.InputRequests[writeElicitID]
+	if !ok || req.Method != mcp.MethodElicitationCreate || req.Elicitation == nil {
+		t.Fatalf("expected elicitation input request %q, got %#v", writeElicitID, result.InputRequests)
+	}
+	if result.RequestState == "" {
+		t.Fatal("input_required result must carry a request state")
+	}
+	return result.RequestState
+}
+
+// requireExecuted asserts the call got past the confirmation gate. The
+// test plugin has no handler, so execution itself fails.
+func requireExecuted(t *testing.T, result modernToolResult) {
+	t.Helper()
+	if result.needsInput() {
+		t.Fatal("expected tool to execute, got another input_required round")
+	}
+	text := result.text()
+	for _, gate := range []string{"declined by user", "confirmation failed", "elicitation support"} {
+		if strings.Contains(text, gate) {
+			t.Fatalf("expected tool to execute, got gate result: %s", text)
+		}
+	}
+	if !result.IsError {
+		t.Error("expected error from tool execution (no handler), got success")
+	}
+}
+
+func TestElicitation_Modern_ConfirmRoundTrip(t *testing.T) {
+	srv := modernTestServer(t, true, nil)
+	args := map[string]any{"project": "PROJ", "password": "hunter2"}
+
+	first := callModernTool(t, srv, "test_write", modernCall{args: args, caps: modernElicitCaps})
+	state := requireInputRequired(t, first)
+
+	msg := first.InputRequests[writeElicitID].Elicitation.Message
+	if !strings.Contains(msg, "test_write") || !strings.Contains(msg, "PROJ") {
+		t.Errorf("confirmation should show tool name and params, got: %s", msg)
+	}
+	if strings.Contains(msg, "hunter2") {
+		t.Errorf("confirmation should scrub sensitive params, got: %s", msg)
+	}
+	if strings.Contains(state, "hunter2") || strings.Contains(state, "PROJ") {
+		t.Errorf("request state must not expose params, got: %s", state)
+	}
+
+	retry := callModernTool(t, srv, "test_write", modernCall{
+		args:      args,
+		caps:      modernElicitCaps,
+		state:     state,
+		responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	})
+	requireExecuted(t, retry)
+}
+
+func TestElicitation_Modern_Declined(t *testing.T) {
+	srv := modernTestServer(t, true, nil)
+	state := requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{caps: modernElicitCaps}))
+
+	for _, action := range []mcp.ElicitationResponseAction{
+		mcp.ElicitationResponseActionDecline,
+		mcp.ElicitationResponseActionCancel,
+	} {
+		if action == mcp.ElicitationResponseActionCancel {
+			state = requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{caps: modernElicitCaps}))
+		}
+		result := callModernTool(t, srv, "test_write", modernCall{
+			caps:      modernElicitCaps,
+			state:     state,
+			responses: confirmAnswer(action),
+		})
+		if result.needsInput() || !result.IsError || !strings.Contains(result.text(), "declined by user") {
+			t.Errorf("%s: expected decline result, got resultType=%q text=%q", action, result.ResultType, result.text())
+		}
+	}
+}
+
+func TestElicitation_Modern_ChangedArgumentsReprompt(t *testing.T) {
+	srv := modernTestServer(t, true, nil)
+	state := requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{
+		args: map[string]any{"to": "alice@example.com"},
+		caps: modernElicitCaps,
+	}))
+
+	result := callModernTool(t, srv, "test_write", modernCall{
+		args:      map[string]any{"to": "mallory@example.com"},
+		caps:      modernElicitCaps,
+		state:     state,
+		responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	})
+	newState := requireInputRequired(t, result)
+	if newState == state {
+		t.Error("re-prompt must issue a fresh request state")
+	}
+	if msg := result.InputRequests[writeElicitID].Elicitation.Message; !strings.Contains(msg, "mallory@example.com") {
+		t.Errorf("re-prompt should show the new arguments, got: %s", msg)
+	}
+}
+
+func TestElicitation_Modern_PresuppliedAcceptReprompts(t *testing.T) {
+	srv := modernTestServer(t, true, nil)
+	result := callModernTool(t, srv, "test_write", modernCall{
+		caps:      modernElicitCaps,
+		responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	})
+	requireInputRequired(t, result)
+}
+
+func TestElicitation_Modern_InvalidStateReprompts(t *testing.T) {
+	srv := modernTestServer(t, true, nil)
+	issued := requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{caps: modernElicitCaps}))
+	payload, sig, _ := strings.Cut(issued, ".")
+
+	for name, state := range map[string]string{
+		"constant":       "wtmcp-write-confirm",
+		"garbage":        "not.a-valid-state",
+		"tampered-sig":   payload + "." + strings.Repeat("A", len(sig)),
+		"tampered-body":  "e30." + sig,
+		"missing-sig":    payload,
+		"empty-sig-part": payload + ".",
+	} {
+		result := callModernTool(t, srv, "test_write", modernCall{
+			caps:      modernElicitCaps,
+			state:     state,
+			responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+		})
+		if !result.needsInput() {
+			t.Errorf("%s: invalid state must not pass the gate, got text=%q", name, result.text())
+		}
+	}
+}
+
+func TestElicitation_Modern_StateMissingResponseReprompts(t *testing.T) {
+	srv := modernTestServer(t, true, nil)
+	state := requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{caps: modernElicitCaps}))
+
+	requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{caps: modernElicitCaps, state: state}))
+
+	// The state was not consumed by the incomplete retry.
+	requireExecuted(t, callModernTool(t, srv, "test_write", modernCall{
+		caps:      modernElicitCaps,
+		state:     state,
+		responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	}))
+}
+
+func TestElicitation_Modern_StateNotTransferableAcrossTools(t *testing.T) {
+	srv := modernTestServer(t, true, nil)
+	state := requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{caps: modernElicitCaps}))
+
+	result := callModernTool(t, srv, "test_write_other", modernCall{
+		caps:      modernElicitCaps,
+		state:     state,
+		responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	})
+	requireInputRequired(t, result)
+}
+
+func TestElicitation_Modern_StateSingleUse(t *testing.T) {
+	srv := modernTestServer(t, true, nil)
+	state := requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{caps: modernElicitCaps}))
+	retry := modernCall{
+		caps:      modernElicitCaps,
+		state:     state,
+		responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	}
+
+	requireExecuted(t, callModernTool(t, srv, "test_write", retry))
+	requireInputRequired(t, callModernTool(t, srv, "test_write", retry))
+}
+
+func TestElicitation_Modern_NoCapabilityStrictBlocks(t *testing.T) {
+	srv := modernTestServer(t, true, nil)
+	for name, caps := range map[string]map[string]any{
+		"no-elicitation": {},
+		"url-only":       {"elicitation": map[string]any{"url": map[string]any{}}},
+	} {
+		result := callModernTool(t, srv, "test_write", modernCall{caps: caps})
+		if result.needsInput() {
+			t.Errorf("%s: must not send an input request to a client without form elicitation", name)
+		}
+		if !result.IsError || !strings.Contains(result.text(), "write tools require elicitation support") {
+			t.Errorf("%s: expected strict-mode block, got: %q", name, result.text())
+		}
+	}
+}
+
+func TestElicitation_Modern_NoCapabilityNonStrictProceeds(t *testing.T) {
+	srv := modernTestServer(t, false, nil)
+	requireExecuted(t, callModernTool(t, srv, "test_write", modernCall{caps: map[string]any{}}))
+}
+
+func TestElicitation_Modern_FormCapabilityPrompts(t *testing.T) {
+	srv := modernTestServer(t, true, nil)
+	caps := map[string]any{"elicitation": map[string]any{"form": map[string]any{}, "url": map[string]any{}}}
+	requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{caps: caps}))
+}
+
+func TestElicitation_Modern_ReadToolNotPrompted(t *testing.T) {
+	srv := modernTestServer(t, true, nil)
+	result := callModernTool(t, srv, "test_read", modernCall{caps: modernElicitCaps})
+	if result.needsInput() {
+		t.Error("read tools must not require confirmation")
+	}
+}
+
+func TestElicitation_Modern_AuditTrail(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "audit.log")
+	auditor, err := audit.New(audit.Config{LogFile: logFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := modernTestServer(t, true, auditor)
+
+	state := requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{caps: modernElicitCaps}))
+	requireExecuted(t, callModernTool(t, srv, "test_write", modernCall{
+		caps:      modernElicitCaps,
+		state:     state,
+		responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	}))
+	_ = auditor.Close()
+
+	data, err := os.ReadFile(logFile) //nolint:gosec // test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	type record struct {
+		Event         string `json:"event"`
+		CorrelationID string `json:"correlation_id"`
+		Action        string `json:"action"`
+		ResultType    string `json:"result_type"`
+		IsError       bool   `json:"is_error"`
+	}
+	var records []record
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var r record
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("decode audit line %q: %v", line, err)
+		}
+		records = append(records, r)
+	}
+
+	want := []record{
+		{Event: "elicitation", Action: "requested"},
+		{Event: "tool_call", ResultType: "input_required"},
+		{Event: "elicitation", Action: "accept"},
+		{Event: "tool_call", IsError: true},
+	}
+	if len(records) != len(want) {
+		t.Fatalf("expected %d audit records, got %d:\n%s", len(want), len(records), data)
+	}
+	cid := records[0].CorrelationID
+	if cid == "" {
+		t.Fatal("audit records must carry a correlation id")
+	}
+	for i, r := range records {
+		if r.Event != want[i].Event || r.Action != want[i].Action ||
+			r.ResultType != want[i].ResultType || r.IsError != want[i].IsError {
+			t.Errorf("record %d: got %+v, want %+v", i, r, want[i])
+		}
+		if r.CorrelationID != cid {
+			t.Errorf("record %d: both rounds should share correlation id %q, got %q", i, cid, r.CorrelationID)
+		}
+	}
+}
+
+func TestElicitation_Modern_InvalidRetryAudited(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "audit.log")
+	auditor, err := audit.New(audit.Config{LogFile: logFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := modernTestServer(t, true, auditor)
+
+	requireInputRequired(t, callModernTool(t, srv, "test_write", modernCall{
+		caps:      modernElicitCaps,
+		responses: confirmAnswer(mcp.ElicitationResponseActionAccept),
+	}))
+	_ = auditor.Close()
+
+	data, err := os.ReadFile(logFile) //nolint:gosec // test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"action":"invalid_retry"`) {
+		t.Errorf("discarded confirmation should be audited, got:\n%s", data)
+	}
+	if !strings.Contains(string(data), `"action":"requested"`) {
+		t.Errorf("fresh confirmation request should be audited, got:\n%s", data)
+	}
+}
+
+func TestConfirmStateStore_Expired(t *testing.T) {
+	store := newConfirmStateStore()
+	now := time.Now()
+	store.now = func() time.Time { return now }
+	params := []byte(`{"a":1}`)
+
+	state := store.issue("cid", "p", "t", params)
+	store.now = func() time.Time { return now.Add(writeConfirmTTL + time.Second) }
+
+	if _, err := store.redeem(state, "p", "t", params); !errors.Is(err, errConfirmStateExpired) {
+		t.Errorf("expected expired error, got %v", err)
+	}
+}
+
+func TestConfirmStateStore_Binding(t *testing.T) {
+	store := newConfirmStateStore()
+	params := []byte(`{"a":1}`)
+	state := store.issue("cid-1", "p", "t", params)
+
+	for name, tc := range map[string]struct {
+		plugin, tool string
+		params       []byte
+	}{
+		"plugin": {"other", "t", params},
+		"tool":   {"p", "other", params},
+		"params": {"p", "t", []byte(`{"a":2}`)},
+	} {
+		if _, err := store.redeem(state, tc.plugin, tc.tool, tc.params); !errors.Is(err, errConfirmStateMismatch) {
+			t.Errorf("%s: expected mismatch, got %v", name, err)
+		}
+	}
+
+	cid, err := store.redeem(state, "p", "t", params)
+	if err != nil || cid != "cid-1" {
+		t.Fatalf("expected redeem to return cid-1, got %q, %v", cid, err)
+	}
+	if _, err := store.redeem(state, "p", "t", params); !errors.Is(err, errConfirmStateReplayed) {
+		t.Errorf("expected replay error, got %v", err)
+	}
+	if _, err := newConfirmStateStore().redeem(state, "p", "t", params); !errors.Is(err, errConfirmStateMismatch) {
+		t.Errorf("state from another process key must not verify, got %v", err)
 	}
 }
