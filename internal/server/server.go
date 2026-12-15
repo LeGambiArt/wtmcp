@@ -256,8 +256,17 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 			var outputText string
 			var isErr bool
 			var errMsg string
+			var inputRequired bool
 
 			defer func() {
+				// A round that only asked the client for input did not
+				// execute the tool: keep it out of the metrics and mark it
+				// in the audit log so it is not mistaken for a write.
+				if inputRequired {
+					auditor.ToolCallInputRequired(ctx, plugName, toolName,
+						inputRaw, time.Since(start))
+					return
+				}
 				if collector != nil {
 					collector.Record(toolName, plugName, start,
 						inputRaw, outputText, isErr)
@@ -309,61 +318,26 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 			}
 
 			if !isRead && elicitation && !isDryRun {
-				scrubbedParams := elicitScrubber.ScrubJSON(params)
-				elicitResult, elicitErr := srv.RequestElicitation(ctx,
-					mcp.ElicitationRequest{
-						Params: mcp.ElicitationParams{
-							Mode: mcp.ElicitationModeForm,
-							Message: fmt.Sprintf(
-								"Confirm: execute %s?\n\nParameters:\n%s",
-								toolName, formatElicitParams(scrubbedParams, maxElicitParamLen)),
-							RequestedSchema: map[string]any{
-								"type":       "object",
-								"properties": map[string]any{},
-							},
-						},
-					})
-
-				var elicitAction string
-				var elicitBlock bool
-				switch {
-				case errors.Is(elicitErr, mcpserver.ErrElicitationNotSupported):
-					elicitAction = "unsupported"
-					if elicitationStrict {
-						elicitBlock = true
-						log.Printf("[%s] elicitation not supported by client (strict mode: blocking write)", plugName)
-					} else {
-						log.Printf("[%s] elicitation not supported by client", plugName)
+				var elicitResult *mcp.CallToolResult
+				var proceed bool
+				ctx, elicitResult, proceed = handleWriteElicitation(
+					ctx, srv, req, toolName, plugName, params,
+					elicitationStrict, auditor)
+				if !proceed {
+					if elicitResult.NeedsInput() {
+						inputRequired = true
+						return elicitResult, nil
 					}
-				case elicitErr != nil:
-					elicitAction = "error"
-					elicitBlock = true
-					log.Printf("[%s] elicitation error for %s: %v", plugName, toolName, elicitErr)
-				case elicitResult == nil:
-					elicitAction = "error"
-					elicitBlock = true
-					log.Printf("[%s] elicitation returned nil for %s", plugName, toolName)
-				case elicitResult.Action != mcp.ElicitationResponseActionAccept:
-					elicitAction = string(elicitResult.Action)
-					elicitBlock = true
-				default:
-					elicitAction = "accept"
-				}
-
-				auditor.Elicitation(ctx, plugName, toolName, elicitAction)
-
-				if elicitBlock {
-					switch elicitAction {
-					case "error":
-						outputText = fmt.Sprintf("%s: confirmation failed, please try again", toolName)
-					case "unsupported":
-						outputText = fmt.Sprintf("%s: write tools require elicitation support", toolName)
-					default:
-						outputText = fmt.Sprintf("%s: operation declined by user", toolName)
+					text := ""
+					if len(elicitResult.Content) > 0 {
+						if tc, ok := elicitResult.Content[0].(mcp.TextContent); ok {
+							text = tc.Text
+						}
 					}
+					outputText = text
 					isErr = true
 					errMsg = outputText
-					return frameErrorResult(outputText), nil
+					return elicitResult, nil
 				}
 			}
 

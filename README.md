@@ -176,9 +176,11 @@ cache:
 
 Structured JSON audit log with UUIDv7 correlation IDs:
 
-- Tool call events: plugin, tool, parameters (scrubbed), duration
-- Elicitation events: plugin, tool, action (accept/decline/cancel/
-  error/unsupported)
+- Tool call events: plugin, tool, parameters (scrubbed), duration;
+  rounds that only requested confirmation from a 2026-07-28 client
+  are marked `result_type: input_required`
+- Elicitation events: plugin, tool, action (requested/accept/decline/
+  cancel/error/unsupported/invalid_retry)
 - HTTP proxy events: method, host, path, status, response size
 - Credential scrubbing: field names (password, token, secret),
   JWT detection (`eyJ` prefix), high-entropy string detection
