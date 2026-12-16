@@ -313,12 +313,18 @@ func (p *Process) forceStop() error {
 		if p.cancel != nil {
 			p.cancel()
 		}
-		return p.wait()
+		if err := p.wait(); err != nil {
+			log.Printf("[%s] force stop: process reaped (exit: %v)", p.manifest.Name, err)
+		}
+		return nil
 	}
 
 	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		p.cmd.Process.Kill() //nolint:errcheck,gosec // best effort
-		return p.cmd.Wait()
+		if err := p.cmd.Wait(); err != nil {
+			log.Printf("[%s] force stop: process reaped (exit: %v)", p.manifest.Name, err)
+		}
+		return nil
 	}
 
 	done := make(chan error, 1)
@@ -326,13 +332,19 @@ func (p *Process) forceStop() error {
 
 	select {
 	case err := <-done:
-		return err
+		if err != nil {
+			log.Printf("[%s] force stop: process reaped (exit: %v)", p.manifest.Name, err)
+		}
+		return nil
 	case <-time.After(p.shutdownKillAfter):
 		log.Printf("[%s] SIGTERM timed out, sending SIGKILL", p.manifest.Name)
 		p.cmd.Process.Kill() //nolint:errcheck,gosec // best effort
 		select {
 		case err := <-done:
-			return err
+			if err != nil {
+				log.Printf("[%s] force stop: process reaped (exit: %v)", p.manifest.Name, err)
+			}
+			return nil
 		case <-time.After(5 * time.Second):
 			log.Printf("[%s] WARNING: process did not exit after SIGKILL", p.manifest.Name)
 			return fmt.Errorf("process %d did not exit after SIGKILL", p.cmd.Process.Pid)
