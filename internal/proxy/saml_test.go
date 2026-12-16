@@ -647,7 +647,7 @@ func TestInitSAMLSessionFormFirst(t *testing.T) {
 	client := srv.Client()
 	client.Jar = jar
 
-	err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
 	if err != nil {
 		t.Fatalf("InitSAMLSession failed: %v", err)
 	}
@@ -665,6 +665,71 @@ func TestInitSAMLSessionFormFirst(t *testing.T) {
 	}
 	if !found {
 		t.Error("session cookie not set after SAML init")
+	}
+}
+
+
+func TestInitSAMLSessionResponseFormFirst(t *testing.T) {
+	// RewardZone pattern: the init URL itself comes back (after the
+	// redirect binding round trip at the IdP) as a post-binding
+	// SAMLResponse form aimed at the SP's ACS endpoint, and the ACS
+	// completes with a redirect to /sso/<sessionToken>.
+	var acsPosts atomic.Int32
+	mux := http.NewServeMux()
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	mux.HandleFunc("/saml/login", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprintf(w, `<html><body><form name="saml-post-binding" method="post" action="%s/saml/acs">
+			<input type="hidden" name="SAMLResponse" value="base64encodedresponse"/>
+			<input type="hidden" name="RelayState" value="/"/>
+		</form></body></html>`, srv.URL)
+	})
+
+	mux.HandleFunc("/saml/acs", func(w http.ResponseWriter, r *http.Request) {
+		acsPosts.Add(1)
+		if r.Method != "POST" {
+			t.Errorf("ACS expected POST, got %s", r.Method)
+		}
+		_ = r.ParseForm() //nolint:gosec // test handler, no real request body
+		if r.Form.Get("SAMLResponse") == "" {
+			t.Error("ACS request missing SAMLResponse")
+		}
+		http.SetCookie(w, &http.Cookie{Name: "p2msession", Value: "authenticated", Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+		http.Redirect(w, r, srv.URL+"/so/abc123def456", http.StatusFound)
+	})
+
+	mux.HandleFunc("/so/abc123def456", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body>SPA shell</body></html>`))
+	})
+
+	jar, _ := cookiejar.New(nil)
+	client := srv.Client()
+	client.Jar = jar
+
+	finalURL, err := InitSAMLSession(context.Background(), client, "/saml/login", srv.URL, []string{})
+	if err != nil {
+		t.Fatalf("InitSAMLSession failed: %v", err)
+	}
+	if acsPosts.Load() != 1 {
+		t.Errorf("expected 1 ACS POST, got %d", acsPosts.Load())
+	}
+	if !strings.Contains(finalURL, "/so/abc123def456") {
+		t.Errorf("expected final URL to carry the SP landing path, got %q", finalURL)
+	}
+
+	u, _ := url.Parse(srv.URL)
+	cookies := jar.Cookies(u)
+	found := false
+	for _, c := range cookies {
+		if c.Name == "p2msession" && c.Value == "authenticated" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("session cookie not established in jar")
 	}
 }
 
@@ -700,7 +765,7 @@ func TestInitSAMLSessionRedirectFirst(t *testing.T) {
 	client := srv.Client()
 	client.Jar = jar
 
-	err := InitSAMLSession(context.Background(), client, "/login", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, "/login", srv.URL, []string{})
 	if err != nil {
 		t.Fatalf("InitSAMLSession redirect-first failed: %v", err)
 	}
@@ -720,7 +785,7 @@ func TestInitSAMLSessionNoSAMLContent(t *testing.T) {
 	client := srv.Client()
 	client.Jar = jar
 
-	err := InitSAMLSession(context.Background(), client, "/", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, "/", srv.URL, []string{})
 	if err == nil {
 		t.Fatal("expected error for page with no SAML content")
 	}
@@ -746,7 +811,7 @@ func TestInitSAMLSessionIdPDomainBlocked(t *testing.T) {
 	client := srv.Client()
 	client.Jar = jar
 
-	err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
 	if err == nil {
 		t.Fatal("expected error for blocked IdP domain")
 	}
@@ -801,7 +866,7 @@ func TestInitSAMLSessionFormFirstMultiLeg(t *testing.T) {
 	client := srv.Client()
 	client.Jar = jar
 
-	err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
 	if err != nil {
 		t.Fatalf("InitSAMLSession failed: %v", err)
 	}
@@ -840,7 +905,7 @@ func TestInitSAMLSessionAbsoluteURL(t *testing.T) {
 	client.Jar = jar
 
 	// Pass absolute URL instead of relative path
-	err := InitSAMLSession(context.Background(), client, srv.URL+"/saml.redirect", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, srv.URL+"/saml.redirect", srv.URL, []string{})
 	if err != nil {
 		t.Fatalf("InitSAMLSession with absolute URL failed: %v", err)
 	}
