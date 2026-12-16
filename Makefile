@@ -1,7 +1,11 @@
 .PHONY: all build nosandbox plugins test test-nosandbox lint fmt vet tidy clean help govulncheck
 
-# Go toolchain version — derived from go.mod to stay in sync with dependency bumps
+# Go toolchain version — derived from go.mod to stay in sync with dependency bumps.
+# Pin every go invocation so local runs (build, test, vet, govulncheck) use the
+# same toolchain CI resolves from go.mod — otherwise a newer system toolchain
+# hides stdlib vulnerabilities that CI will catch.
 GO_TOOLCHAIN_VERSION := $(shell sed -n 's/^go //p' go.mod)
+export GOTOOLCHAIN := go$(GO_TOOLCHAIN_VERSION)
 
 # Pinned analysis tools — built from source with the local Go toolchain
 GOLANGCI_LINT_VERSION ?= v2.15.0
@@ -140,9 +144,9 @@ vet: arapuca
 	@echo "Running go vet..."
 	go vet ./...
 
-# Tidy modules (pinned to CI toolchain)
+# Tidy modules
 tidy:
-	GOTOOLCHAIN=go$(GO_TOOLCHAIN_VERSION) go mod tidy
+	go mod tidy
 
 # Install pre-commit hooks
 hooks:
