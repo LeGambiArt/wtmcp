@@ -281,7 +281,14 @@ func (p *Process) Stop(ctx context.Context) error {
 		}
 	}
 
-	return p.wait()
+	// The handler acknowledged shutdown, so the process is expected to
+	// die here — often with SIGKILL from sandbox teardown. Report the
+	// exit only; failing would abort the caller's reload before the
+	// plugin is loaded again.
+	if err := p.wait(); err != nil {
+		log.Printf("[%s] stopped after shutdown (exit: %v)", p.manifest.Name, err)
+	}
+	return nil
 }
 
 func (p *Process) wait() error {

@@ -505,6 +505,10 @@ func (m *Manager) Load(ctx context.Context, name string) error {
 
 	m.handlesMu.Lock()
 	m.handles[name] = handle
+	// A successful (re)load supersedes any earlier failure record;
+	// otherwise tool registration keeps picking the [DISABLED] stubs
+	// and the plugin never recovers without a server restart.
+	delete(m.disabled, name)
 	m.handlesMu.Unlock()
 	log.Printf("loaded plugin %s (v%s, %s, %s)", name,
 		handle.manifest.Version, handle.manifest.Execution, time.Since(start).Round(time.Millisecond))
