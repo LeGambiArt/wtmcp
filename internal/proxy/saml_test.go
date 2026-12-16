@@ -668,7 +668,6 @@ func TestInitSAMLSessionFormFirst(t *testing.T) {
 	}
 }
 
-
 func TestInitSAMLSessionResponseFormFirst(t *testing.T) {
 	// RewardZone pattern: the init URL itself comes back (after the
 	// redirect binding round trip at the IdP) as a post-binding
