@@ -74,8 +74,8 @@ type SPNEGORoundTripper struct {
 	spn              string
 	next             http.RoundTripper
 	proactiveTimeout time.Duration
-	proactive        bool // false = reactive-only (skip proactive SPNEGO)
-	keepOnRedirect   bool // true = keep sending tokens after cross-host redirects
+	proactive        bool     // false = reactive-only (skip proactive SPNEGO)
+	keepOnRedirect   bool     // true = keep sending tokens after cross-host redirects
 	skipHosts        sync.Map // hostname -> skipEntry (expiry after TTL)
 }
 
@@ -95,12 +95,10 @@ func NewSPNEGORoundTripper(spn string, next http.RoundTripper, proactiveTimeout 
 	return newSPNEGORoundTripper(spn, next, proactiveTimeout, proactive, false)
 }
 
-// WithKeepTokenOnRedirect is an opt-out of the cross-host redirect token
-// suppression: plugins whose SSO flow redirects within the trusted
-// allowed_domains (e.g. Keycloak SAML behind auth.redhat.com) need the
-// Negotiate token to follow the redirect, or the IdP falls back to a
-// password prompt.
-// WithKeepTokenOnRedirectWhen applies the opt-out only when cond is true.
+// WithKeepTokenOnRedirectWhen applies the cross-host redirect token
+// opt-out only when cond is true: plugins whose SSO flow redirects
+// within the trusted allowed_domains need the Negotiate token to
+// follow the redirect, or the IdP falls back to a password prompt.
 func (s *SPNEGORoundTripper) WithKeepTokenOnRedirectWhen(cond bool) *SPNEGORoundTripper {
 	if cond {
 		s.keepOnRedirect = true
@@ -108,6 +106,9 @@ func (s *SPNEGORoundTripper) WithKeepTokenOnRedirectWhen(cond bool) *SPNEGORound
 	return s
 }
 
+// WithKeepTokenOnRedirect opts out of the cross-host redirect token
+// suppression: the Negotiate token follows redirects into hosts the
+// plugin already lists in allowed_domains.
 func (s *SPNEGORoundTripper) WithKeepTokenOnRedirect() *SPNEGORoundTripper {
 	s.keepOnRedirect = true
 	return s
