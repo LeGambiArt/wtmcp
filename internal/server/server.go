@@ -310,60 +310,109 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 
 			if !isRead && elicitation && !isDryRun {
 				scrubbedParams := elicitScrubber.ScrubJSON(params)
-				elicitResult, elicitErr := srv.RequestElicitation(ctx,
-					mcp.ElicitationRequest{
-						Params: mcp.ElicitationParams{
-							Mode: mcp.ElicitationModeForm,
-							Message: fmt.Sprintf(
-								"Confirm: execute %s?\n\nParameters:\n%s",
-								toolName, formatElicitParams(scrubbedParams, maxElicitParamLen)),
-							RequestedSchema: map[string]any{
-								"type":       "object",
-								"properties": map[string]any{},
-							},
-						},
-					})
-
-				var elicitAction string
-				var elicitBlock bool
-				switch {
-				case errors.Is(elicitErr, mcpserver.ErrElicitationNotSupported):
-					elicitAction = "unsupported"
-					if elicitationStrict {
-						elicitBlock = true
-						log.Printf("[%s] elicitation not supported by client (strict mode: blocking write)", plugName)
-					} else {
-						log.Printf("[%s] elicitation not supported by client", plugName)
-					}
-				case elicitErr != nil:
-					elicitAction = "error"
-					elicitBlock = true
-					log.Printf("[%s] elicitation error for %s: %v", plugName, toolName, elicitErr)
-				case elicitResult == nil:
-					elicitAction = "error"
-					elicitBlock = true
-					log.Printf("[%s] elicitation returned nil for %s", plugName, toolName)
-				case elicitResult.Action != mcp.ElicitationResponseActionAccept:
-					elicitAction = string(elicitResult.Action)
-					elicitBlock = true
-				default:
-					elicitAction = "accept"
+				elicitParams := mcp.ElicitationParams{
+					Mode: mcp.ElicitationModeForm,
+					Message: fmt.Sprintf(
+						"Confirm: execute %s?\n\nParameters:\n%s",
+						toolName, formatElicitParams(scrubbedParams, maxElicitParamLen)),
+					RequestedSchema: map[string]any{
+						"type":       "object",
+						"properties": map[string]any{},
+					},
 				}
 
-				auditor.Elicitation(ctx, plugName, toolName, elicitAction)
-
-				if elicitBlock {
-					switch elicitAction {
-					case "error":
-						outputText = fmt.Sprintf("%s: confirmation failed, please try again", toolName)
-					case "unsupported":
-						outputText = fmt.Sprintf("%s: write tools require elicitation support", toolName)
-					default:
-						outputText = fmt.Sprintf("%s: operation declined by user", toolName)
+				if mcpserver.IsModernRequest(ctx) {
+					// Protocol version 2026-07-28 removed server-initiated
+					// requests: the confirmation is delivered as an
+					// input_required result and the client retries the call
+					// with the user's answer in params.inputResponses
+					// (SEP-2322, multi round-trip requests).
+					if !clientDeclaresElicitation(ctx) {
+						auditor.Elicitation(ctx, plugName, toolName, "unsupported")
+						if elicitationStrict {
+							log.Printf("[%s] elicitation not declared by client (strict mode: blocking write)", plugName)
+							outputText = fmt.Sprintf("%s: write tools require elicitation support", toolName)
+							isErr = true
+							errMsg = outputText
+							return frameErrorResult(outputText), nil
+						}
+						log.Printf("[%s] elicitation not declared by client", plugName)
+						// Non-strict: proceed without confirmation.
+					} else if response, ok := mcpserver.InputResponse(req.Params.InputResponses, confirmInputID); ok {
+						// Retried call carrying the user's answer to the
+						// confirmation form.
+						if err := response.DecodeFor(mcp.MethodElicitationCreate); err != nil || response.Elicitation == nil {
+							log.Printf("[%s] invalid confirmation response for %s: %v", plugName, toolName, err)
+							auditor.Elicitation(ctx, plugName, toolName, "error")
+							outputText = fmt.Sprintf("%s: confirmation failed, please try again", toolName)
+							isErr = true
+							errMsg = outputText
+							return frameErrorResult(outputText), nil
+						}
+						auditor.Elicitation(ctx, plugName, toolName, string(response.Elicitation.Action))
+						if response.Elicitation.Action != mcp.ElicitationResponseActionAccept {
+							outputText = fmt.Sprintf("%s: operation declined by user", toolName)
+							isErr = true
+							errMsg = outputText
+							return frameErrorResult(outputText), nil
+						}
+					} else {
+						// First attempt: ask the client to confirm.
+						auditor.Elicitation(ctx, plugName, toolName, "requested")
+						outputText = fmt.Sprintf("%s: confirmation requested", toolName)
+						return mcpserver.NewInputRequestBuilder("").
+							Elicit(confirmInputID, elicitParams).
+							ToolResult(), nil
 					}
-					isErr = true
-					errMsg = outputText
-					return frameErrorResult(outputText), nil
+				} else {
+					// Earlier protocol versions: server-initiated
+					// elicitation/create request.
+					elicitResult, elicitErr := srv.RequestElicitation(ctx,
+						mcp.ElicitationRequest{
+							Params: elicitParams,
+						})
+
+					var elicitAction string
+					var elicitBlock bool
+					switch {
+					case errors.Is(elicitErr, mcpserver.ErrElicitationNotSupported):
+						elicitAction = "unsupported"
+						if elicitationStrict {
+							elicitBlock = true
+							log.Printf("[%s] elicitation not supported by client (strict mode: blocking write)", plugName)
+						} else {
+							log.Printf("[%s] elicitation not supported by client", plugName)
+						}
+					case elicitErr != nil:
+						elicitAction = "error"
+						elicitBlock = true
+						log.Printf("[%s] elicitation error for %s: %v", plugName, toolName, elicitErr)
+					case elicitResult == nil:
+						elicitAction = "error"
+						elicitBlock = true
+						log.Printf("[%s] elicitation returned nil for %s", plugName, toolName)
+					case elicitResult.Action != mcp.ElicitationResponseActionAccept:
+						elicitAction = string(elicitResult.Action)
+						elicitBlock = true
+					default:
+						elicitAction = "accept"
+					}
+
+					auditor.Elicitation(ctx, plugName, toolName, elicitAction)
+
+					if elicitBlock {
+						switch elicitAction {
+						case "error":
+							outputText = fmt.Sprintf("%s: confirmation failed, please try again", toolName)
+						case "unsupported":
+							outputText = fmt.Sprintf("%s: write tools require elicitation support", toolName)
+						default:
+							outputText = fmt.Sprintf("%s: operation declined by user", toolName)
+						}
+						isErr = true
+						errMsg = outputText
+						return frameErrorResult(outputText), nil
+					}
 				}
 			}
 
@@ -560,6 +609,24 @@ func registerManagementTools(deps *serverDeps) {
 	if collector != nil {
 		registerToolStats(srv, collector)
 	}
+}
+
+// confirmInputID is the key of the confirmation elicitation within the
+// inputRequests map of an input_required result (SEP-2322). The client
+// echoes the user's answer back under the same key in inputResponses when
+// retrying the tool call.
+const confirmInputID = "confirm"
+
+// clientDeclaresElicitation reports whether a request on the 2026-07-28
+// protocol declared the elicitation capability in _meta. Per the MCP
+// elicitation specification an empty capability object is equivalent to
+// form-mode support, which is all the confirmation gate needs.
+func clientDeclaresElicitation(ctx context.Context) bool {
+	info := mcpserver.RequestProtocolInfoFromContext(ctx)
+	if info == nil || info.ClientCapabilities == nil {
+		return false
+	}
+	return info.ClientCapabilities.Elicitation != nil
 }
 
 // elicitScrubFields is a tighter set of field patterns for

@@ -769,3 +769,268 @@ func TestElicitation_StrictAllowsReadTools(t *testing.T) {
 		t.Errorf("read tools should not be affected by strict mode, got: %s", text)
 	}
 }
+
+// --- modern protocol (2026-07-28) multi round-trip tests ---
+
+// inputRequestView is the wire shape of one entry in an input_required
+// result's inputRequests map.
+type inputRequestView struct {
+	Method string `json:"method"`
+	Params struct {
+		Mode    string `json:"mode"`
+		Message string `json:"message"`
+	} `json:"params"`
+}
+
+// modernClientOpts describes a client speaking protocol version 2026-07-28.
+type modernClientOpts struct {
+	elicitation bool   // declares the elicitation capability in _meta
+	inputResp   string // raw JSON for params.inputResponses; "" to omit
+}
+
+// callToolModern invokes a tool the way a 2026-07-28 client does: the
+// protocol version and client capabilities travel in _meta, and a retry
+// carries the user's answers in inputResponses.
+func callToolModern(ctx context.Context, srv *mcpserver.MCPServer, o modernClientOpts, name string, args map[string]any) mcp.JSONRPCMessage {
+	argsJSON, _ := json.Marshal(args)
+	caps := map[string]any{}
+	if o.elicitation {
+		caps["elicitation"] = map[string]any{"form": map[string]any{}}
+	}
+	params := map[string]any{
+		"name":      name,
+		"arguments": json.RawMessage(argsJSON),
+		"_meta": map[string]any{
+			"io.modelcontextprotocol/protocolVersion":    mcp.ProtocolVersion20260728,
+			"io.modelcontextprotocol/clientCapabilities": caps,
+		},
+	}
+	if o.inputResp != "" {
+		params["inputResponses"] = json.RawMessage(o.inputResp)
+	}
+	msg, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  params,
+	})
+	return srv.HandleMessage(ctx, json.RawMessage(msg))
+}
+
+// extractInputRequired returns the inputRequests map of an input_required
+// response, or nil when the response is a regular tool result.
+func extractInputRequired(t *testing.T, resp mcp.JSONRPCMessage) map[string]inputRequestView {
+	t.Helper()
+	r, ok := resp.(mcp.JSONRPCResponse)
+	if !ok {
+		t.Fatal("expected a JSON-RPC response")
+	}
+	data, err := json.Marshal(r.Result)
+	if err != nil {
+		t.Fatalf("marshal result: %v", err)
+	}
+	var result struct {
+		ResultType    string                      `json:"resultType"`
+		InputRequests map[string]inputRequestView `json:"inputRequests"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	if result.ResultType != string(mcp.ResultTypeInputRequired) {
+		return nil
+	}
+	return result.InputRequests
+}
+
+func TestElicitation_ModernFirstCallReturnsInputRequest(t *testing.T) {
+	srv := elicitTestServer(true, defaultTools)
+	session := &mockPlainSession{}
+	ctx := srv.WithContext(context.Background(), session)
+
+	resp := callToolModern(ctx, srv, modernClientOpts{elicitation: true}, "test_write",
+		map[string]any{"issue_key": "PROJ-123", "password": "hunter2"})
+	requests := extractInputRequired(t, resp)
+	if requests == nil {
+		t.Fatal("expected an input_required result asking for confirmation")
+	}
+	req, ok := requests[confirmInputID]
+	if !ok {
+		t.Fatalf("expected an input request keyed %q, got %v", confirmInputID, requests)
+	}
+	if req.Method != string(mcp.MethodElicitationCreate) {
+		t.Errorf("expected method elicitation/create, got %s", req.Method)
+	}
+	if !strings.Contains(req.Params.Message, "test_write") {
+		t.Errorf("confirmation message should contain tool name, got: %s", req.Params.Message)
+	}
+	if !strings.Contains(req.Params.Message, "PROJ-123") {
+		t.Errorf("confirmation message should contain parameter values, got: %s", req.Params.Message)
+	}
+	if strings.Contains(req.Params.Message, "hunter2") {
+		t.Errorf("password value should be scrubbed, got: %s", req.Params.Message)
+	}
+}
+
+func TestElicitation_ModernRoundTripAccepted(t *testing.T) {
+	srv := elicitTestServer(true, defaultTools)
+	session := &mockPlainSession{}
+	ctx := srv.WithContext(context.Background(), session)
+
+	// First call: the client is asked to confirm.
+	resp := callToolModern(ctx, srv, modernClientOpts{elicitation: true}, "test_write",
+		map[string]any{"target": "x"})
+	if requests := extractInputRequired(t, resp); requests == nil {
+		t.Fatal("expected an input_required result asking for confirmation")
+	}
+
+	// The user accepts; the client retries with the answer.
+	resp = callToolModern(ctx, srv, modernClientOpts{
+		elicitation: true,
+		inputResp:   `{"confirm": {"action": "accept"}}`,
+	}, "test_write", map[string]any{"target": "x"})
+	text, isErr := extractToolText(resp)
+
+	// Past the gate: the tool proceeds and fails with a handler error
+	// (oneshot with no binary), proving the confirmation was honoured.
+	if !isErr {
+		t.Error("expected error from tool execution (no handler), got success")
+	}
+	if strings.Contains(text, "declined by user") || strings.Contains(text, "confirmation failed") {
+		t.Errorf("accepted confirmation should not block, got: %s", text)
+	}
+}
+
+func TestElicitation_ModernRetryDeclined(t *testing.T) {
+	srv := elicitTestServer(true, defaultTools)
+	session := &mockPlainSession{}
+	ctx := srv.WithContext(context.Background(), session)
+
+	resp := callToolModern(ctx, srv, modernClientOpts{
+		elicitation: true,
+		inputResp:   `{"confirm": {"action": "decline"}}`,
+	}, "test_write", map[string]any{"target": "x"})
+	text, isErr := extractToolText(resp)
+
+	if !isErr {
+		t.Error("declined confirmation should return error")
+	}
+	if !strings.Contains(text, "declined by user") {
+		t.Errorf("expected 'declined by user', got: %s", text)
+	}
+}
+
+func TestElicitation_ModernRetryCancelled(t *testing.T) {
+	srv := elicitTestServer(true, defaultTools)
+	session := &mockPlainSession{}
+	ctx := srv.WithContext(context.Background(), session)
+
+	resp := callToolModern(ctx, srv, modernClientOpts{
+		elicitation: true,
+		inputResp:   `{"confirm": {"action": "cancel"}}`,
+	}, "test_write", map[string]any{"target": "x"})
+	text, isErr := extractToolText(resp)
+
+	if !isErr {
+		t.Error("cancelled confirmation should return error")
+	}
+	if !strings.Contains(text, "declined by user") {
+		t.Errorf("expected 'declined by user', got: %s", text)
+	}
+}
+
+func TestElicitation_ModernRetryMalformed(t *testing.T) {
+	srv := elicitTestServer(true, defaultTools)
+	session := &mockPlainSession{}
+	ctx := srv.WithContext(context.Background(), session)
+
+	resp := callToolModern(ctx, srv, modernClientOpts{
+		elicitation: true,
+		inputResp:   `{"confirm": {"action": 42}}`,
+	}, "test_write", map[string]any{"target": "x"})
+	text, isErr := extractToolText(resp)
+
+	if !isErr {
+		t.Error("malformed confirmation response should return error")
+	}
+	if !strings.Contains(text, "confirmation failed") {
+		t.Errorf("expected 'confirmation failed', got: %s", text)
+	}
+}
+
+func elicitNonStrictTestServer(tools []plugin.ToolDef) *mcpserver.MCPServer {
+	mgr := plugin.NewManagerForTest()
+	mgr.SetManifest("test-plugin", &plugin.Manifest{
+		Name:      "test-plugin",
+		Execution: "oneshot",
+		Tools:     tools,
+	})
+	mgr.SetHandle("test-plugin")
+
+	cfg := config.DefaultConfig()
+	elicitation := true
+	strict := false
+	cfg.Security.Elicitation = &elicitation
+	cfg.Security.ElicitationStrict = &strict
+
+	rl, _ := ratelimit.New("1000/m", nil, "10000/m")
+	index := NewToolIndex(mgr, false)
+	srv, _ := New("test", mgr, cfg, index, nil, nil, rl, nil, true)
+	return srv
+}
+
+func TestElicitation_ModernClientNoCapabilityStrict(t *testing.T) {
+	srv := elicitTestServer(true, defaultTools) // strict is the default
+	session := &mockPlainSession{}
+	ctx := srv.WithContext(context.Background(), session)
+
+	resp := callToolModern(ctx, srv, modernClientOpts{elicitation: false}, "test_write", nil)
+	text, isErr := extractToolText(resp)
+
+	if !isErr {
+		t.Error("strict mode should block write tools when the client does not declare elicitation")
+	}
+	if !strings.Contains(text, "write tools require elicitation support") {
+		t.Errorf("expected strict-mode message, got: %s", text)
+	}
+}
+
+func TestElicitation_ModernClientNoCapabilityNonStrict(t *testing.T) {
+	srv := elicitNonStrictTestServer(defaultTools)
+	session := &mockPlainSession{}
+	ctx := srv.WithContext(context.Background(), session)
+
+	resp := callToolModern(ctx, srv, modernClientOpts{elicitation: false}, "test_write", nil)
+	text, isErr := extractToolText(resp)
+
+	// Non-strict: falls through to execution — tool fails with a handler
+	// error (not an elicitation error).
+	if !isErr {
+		t.Error("expected error from tool execution (no handler), got success")
+	}
+	if strings.Contains(text, "declined by user") || strings.Contains(text, "elicitation support") {
+		t.Errorf("non-strict should fall through, got: %s", text)
+	}
+}
+
+func TestElicitation_ModernDryRunSkipsConfirmation(t *testing.T) {
+	srv := elicitTestServer(true, dryRunTools)
+	session := &mockPlainSession{}
+	ctx := srv.WithContext(context.Background(), session)
+
+	resp := callToolModern(ctx, srv, modernClientOpts{elicitation: true}, "test_dryrun_write",
+		map[string]any{"dry_run": true, "target": "x"})
+	if requests := extractInputRequired(t, resp); requests != nil {
+		t.Error("dry_run=true should skip the confirmation gate")
+	}
+}
+
+func TestElicitation_ModernReadToolSkipped(t *testing.T) {
+	srv := elicitTestServer(true, defaultTools)
+	session := &mockPlainSession{}
+	ctx := srv.WithContext(context.Background(), session)
+
+	resp := callToolModern(ctx, srv, modernClientOpts{elicitation: true}, "test_read", nil)
+	if requests := extractInputRequired(t, resp); requests != nil {
+		t.Error("read tools should never trigger confirmation")
+	}
+}
