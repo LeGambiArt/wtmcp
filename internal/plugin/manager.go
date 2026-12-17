@@ -505,6 +505,10 @@ func (m *Manager) Load(ctx context.Context, name string) error {
 
 	m.handlesMu.Lock()
 	m.handles[name] = handle
+	// A successful (re)load supersedes any earlier failure record;
+	// otherwise tool registration keeps picking the [DISABLED] stubs
+	// and the plugin never recovers without a server restart.
+	delete(m.disabled, name)
 	m.handlesMu.Unlock()
 	log.Printf("loaded plugin %s (v%s, %s, %s)", name,
 		handle.manifest.Version, handle.manifest.Execution, time.Since(start).Round(time.Millisecond))
@@ -658,6 +662,14 @@ func (m *Manager) preparePlugin(ctx context.Context, name string) (*Handle, erro
 	manifest, ok := m.manifests[name]
 	if !ok {
 		return nil, fmt.Errorf("unknown plugin: %s", name)
+	}
+
+	// Re-enforce the operator's provider policy on every (re)load.
+	// LoadAll checks it once at discovery time, but Reload reaches
+	// Load directly: without this gate a plugin_reload would revive
+	// a plugin whose auth provider the operator disabled.
+	if reason := m.checkDisabledProvider(manifest); reason != "" {
+		return nil, fmt.Errorf("%s", reason)
 	}
 
 	// Resolve config
@@ -922,6 +934,16 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 	// Wait for initial loading to complete before reloading.
 	m.WaitLoaded()
 
+	// Reject names that were never discovered: proceeding would run
+	// Load, fail, and record a disabled entry with a nil manifest,
+	// which panics any later DisabledPlugins() caller.
+	m.handlesMu.RLock()
+	_, known := m.manifests[name]
+	m.handlesMu.RUnlock()
+	if !known {
+		return fmt.Errorf("unknown plugin: %s", name)
+	}
+
 	// Serialize reloads: the control watcher and MCP dispatch can
 	// both trigger Reload concurrently. The reloadMu serialization
 	// makes the handlesMu lock gaps between helpers safe — no
@@ -1013,7 +1035,9 @@ func (m *Manager) reloadUpdateEnv(name, group string, vars map[string]string, lo
 	}
 	m.envGroups[group] = vars
 	delete(m.envErrors, group)
-	delete(m.disabled, name)
+	// The disabled record is deliberately left in place: only a
+	// successful Load clears it, so the provider gate and every
+	// other load-time check still run before a plugin is revived.
 	log.Printf("[%s] env group %s re-read (%d vars)", name, group, len(vars))
 	return nil
 }
