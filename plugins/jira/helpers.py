@@ -849,5 +849,14 @@ def resolve_field_value(value, field_type, is_cloud=False):
         if not isinstance(value, str):
             raise ValueError(f"User field requires a string value (accountId or username), got {type(value).__name__}")
         return ({"accountId": value} if is_cloud else {"name": value}), field_type
+    elif field_type == "multi-user":
+        if isinstance(value, list):
+            values = [str(v).strip() for v in value]
+        else:
+            values = [v.strip() for v in str(value).split(",")]
+        values = [v for v in values if v]
+        if not values:
+            raise ValueError("Multi-user field requires at least one accountId or username")
+        return ([{"accountId": v} for v in values] if is_cloud else [{"name": v} for v in values]), field_type
     else:
         return value, field_type

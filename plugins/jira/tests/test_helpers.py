@@ -700,6 +700,31 @@ class TestResolveFieldValue:
         val, ft = resolve_field_value("", "user", is_cloud=True)
         assert val == {"accountId": ""}
 
+    def test_multi_user_cloud_single(self):
+        val, ft = resolve_field_value("70121:abc", "multi-user", is_cloud=True)
+        assert val == [{"accountId": "70121:abc"}]
+        assert ft == "multi-user"
+
+    def test_multi_user_cloud_comma_separated(self):
+        val, ft = resolve_field_value("70121:abc, 70121:def", "multi-user", is_cloud=True)
+        assert val == [{"accountId": "70121:abc"}, {"accountId": "70121:def"}]
+
+    def test_multi_user_server(self):
+        val, ft = resolve_field_value("jdoe, asmith", "multi-user", is_cloud=False)
+        assert val == [{"name": "jdoe"}, {"name": "asmith"}]
+
+    def test_multi_user_list_input(self):
+        val, ft = resolve_field_value(["70121:abc", 12345], "multi-user", is_cloud=True)
+        assert val == [{"accountId": "70121:abc"}, {"accountId": "12345"}]
+
+    def test_multi_user_skips_empty_entries(self):
+        val, ft = resolve_field_value(" 70121:abc , , 70121:def ", "multi-user", is_cloud=True)
+        assert val == [{"accountId": "70121:abc"}, {"accountId": "70121:def"}]
+
+    def test_multi_user_empty(self):
+        with pytest.raises(ValueError, match="at least one"):
+            resolve_field_value(" , , ", "multi-user", is_cloud=True)
+
     def test_text_passthrough(self):
         val, ft = resolve_field_value("hello", "text")
         assert val == "hello"

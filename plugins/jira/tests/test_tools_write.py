@@ -520,6 +520,50 @@ class TestSetCustomField:
             put_body = mock_http.call_args_list[0][1].get("body") or mock_http.call_args_list[0][0][3]
             assert put_body["fields"]["customfield_10003"] == [{"name": "9.8"}, {"name": "10.2"}]
 
+    def test_multi_user_type(self):
+        responses = [
+            (204, {}, {}),  # PUT
+            (200, {"fields": {"customfield_10317": [{"accountId": "70121:abc"}]}}, {}),  # GET verify
+        ]
+        with patch.object(handler, "is_cloud", True), patch.object(handler, "http", side_effect=responses) as mock_http:
+            result = tools_write.set_custom_field(
+                {
+                    "issue_key": "PROJ-1",
+                    "field_id": "customfield_10317",
+                    "value": "70121:abc",
+                    "field_type": "multi-user",
+                    "dry_run": False,
+                }
+            )
+            put_body = mock_http.call_args_list[0][1].get("body") or mock_http.call_args_list[0][0][3]
+            assert put_body["fields"]["customfield_10317"] == [{"accountId": "70121:abc"}]
+            assert result["success"] is True
+
+    def test_multi_user_type_multiple(self):
+        responses = [
+            (204, {}, {}),
+            (
+                200,
+                {"fields": {"customfield_10317": [{"accountId": "70121:abc"}, {"accountId": "70121:def"}]}},
+                {},
+            ),
+        ]
+        with patch.object(handler, "is_cloud", True), patch.object(handler, "http", side_effect=responses) as mock_http:
+            tools_write.set_custom_field(
+                {
+                    "issue_key": "PROJ-1",
+                    "field_id": "customfield_10317",
+                    "value": "70121:abc, 70121:def",
+                    "field_type": "multi-user",
+                    "dry_run": False,
+                }
+            )
+            put_body = mock_http.call_args_list[0][1].get("body") or mock_http.call_args_list[0][0][3]
+            assert put_body["fields"]["customfield_10317"] == [
+                {"accountId": "70121:abc"},
+                {"accountId": "70121:def"},
+            ]
+
     def test_verify_warns_on_unchanged(self):
         responses = [
             (204, {}, {}),  # PUT succeeds
