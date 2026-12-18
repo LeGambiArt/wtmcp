@@ -287,3 +287,61 @@ func TestToolIndexUnloadedPluginExcluded(t *testing.T) {
 		t.Error("tool from unloaded plugin should not be in index")
 	}
 }
+
+func TestToolIndexColdPluginSearchable(t *testing.T) {
+	// Under lazy start a cold plugin has neither a handle nor a
+	// disable entry, but its tools are callable (dispatch
+	// cold-starts on first use) — the index must include them, or
+	// tool_search cannot find any deferred tool for the whole
+	// session.
+	mgr := plugin.NewManagerForTest()
+	mgr.SetLazyStartForTest()
+	mgr.SetManifest("coldp", &plugin.Manifest{
+		Name: "coldp",
+		Tools: []plugin.ToolDef{
+			{Name: "coldp_primary", Description: "Primary tool", Access: "read", Visibility: "primary"},
+			{Name: "coldp_deferred", Description: "Deferred tool", Access: "read"},
+		},
+	})
+
+	idx := NewToolIndex(mgr, false)
+	results := idx.Search("coldp_deferred", "", 10, false)
+	if len(results) == 0 {
+		t.Fatal("tool_search must find a cold plugin's deferred tool")
+	}
+	if results[0].Name != "coldp_deferred" {
+		t.Errorf("result = %q, want coldp_deferred", results[0].Name)
+	}
+	if _, ok := idx.Get("coldp_deferred"); !ok {
+		t.Error("deferred cold tool missing from the index")
+	}
+
+	// The category summary includes the cold plugin, labeled cold.
+	summary := idx.CategorySummary()
+	if !strings.Contains(summary, "coldp") {
+		t.Errorf("category summary omits the cold plugin: %s", summary)
+	}
+	if !strings.Contains(summary, "cold") {
+		t.Errorf("category summary must label the cold plugin: %s", summary)
+	}
+}
+
+func TestToolIndexColdReadOnlyFiltering(t *testing.T) {
+	mgr := plugin.NewManagerForTest()
+	mgr.SetLazyStartForTest()
+	mgr.SetManifest("coldrw", &plugin.Manifest{
+		Name: "coldrw",
+		Tools: []plugin.ToolDef{
+			{Name: "coldrw_read", Description: "Read tool", Access: "read"},
+			{Name: "coldrw_write", Description: "Write tool", Access: "write"},
+		},
+	})
+
+	idx := NewToolIndex(mgr, true)
+	if _, ok := idx.Get("coldrw_read"); !ok {
+		t.Error("read tool of a cold plugin must be in a readOnly index")
+	}
+	if _, ok := idx.Get("coldrw_write"); ok {
+		t.Error("write tool of a cold plugin must be excluded from a readOnly index")
+	}
+}

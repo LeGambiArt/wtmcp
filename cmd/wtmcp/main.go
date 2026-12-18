@@ -200,17 +200,32 @@ func run(forceStdio bool) error {
 		VaultPassword: vaultResolver,
 		Decryptor:     decryptor,
 	}
-	envResult, err := config.LoadEnvGroups(envDir, envOpts)
-	if err != nil {
-		return fmt.Errorf("load env: %w", err)
-	}
-	if envResult.DirError != "" {
-		msg := fmt.Sprintf("WARNING: env.d directory error, all credential plugins disabled: %s", envResult.DirError)
-		log.Println(msg)
-		fmt.Fprintln(os.Stderr, msg)
-	}
-	for group, msg := range envResult.Errors {
-		log.Printf("WARNING: env group %s disabled: %s", group, msg)
+	// With lazy start, no bulk env.d decryption: groups load
+	// per-plugin on first use (Manager.StartCold), so startup never
+	// costs the vault unlock ceremony for plugins the session may
+	// not use.
+	var envGroups config.EnvGroups
+	var envErrors map[string]string
+	var envDirError string
+	if cfg.Plugins.LazyStart {
+		envGroups = make(config.EnvGroups)
+		envErrors = make(map[string]string)
+	} else {
+		envResult, err := config.LoadEnvGroups(envDir, envOpts)
+		if err != nil {
+			return fmt.Errorf("load env: %w", err)
+		}
+		envGroups = envResult.Groups
+		envErrors = envResult.Errors
+		envDirError = envResult.DirError
+		if envResult.DirError != "" {
+			msg := fmt.Sprintf("WARNING: env.d directory error, all credential plugins disabled: %s", envResult.DirError)
+			log.Println(msg)
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		for group, msg := range envResult.Errors {
+			log.Printf("WARNING: env group %s disabled: %s", group, msg)
+		}
 	}
 
 	// CLI flag escalates to read-only (one-way: cannot disable via CLI
@@ -292,7 +307,7 @@ func run(forceStdio bool) error {
 		}
 	}
 
-	mgr := plugin.NewManager(authReg, httpProxy, cacheStore, cfg, envResult.Groups, envResult.Errors, envResult.DirError, wd, envDir, envOpts, sessionDir, mgrOpts)
+	mgr := plugin.NewManager(authReg, httpProxy, cacheStore, cfg, envGroups, envErrors, envDirError, wd, envDir, envOpts, sessionDir, mgrOpts)
 	mgr.SetSandbox(sbMgr)
 
 	if err := mgr.Discover(cfg.PluginDirs, cfg.UserPluginDir); err != nil {
@@ -467,6 +482,9 @@ func runCheck() error {
 		fmt.Printf("plugin mode: default\n")
 	}
 	fmt.Printf("user plugins: %v\n", result.Config.Plugins.UserPlugins)
+	if result.Config.Plugins.LazyStart {
+		fmt.Printf("lazy start: enabled (plugins start on first use)\n")
+	}
 
 	diagnostic.PrintVaultStatus(os.Stdout, result)
 	diagnostic.PrintEnvGroups(os.Stdout, result)

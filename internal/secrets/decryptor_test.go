@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -132,6 +133,36 @@ func TestMultiDecryptorNoResolver(t *testing.T) {
 	_, err = d.Decrypt(encrypted, "test")
 	if err == nil {
 		t.Fatal("expected error with no resolver")
+	}
+}
+
+func TestMultiDecryptorWtmcpPasswordFailureCarriesResolverReason(t *testing.T) {
+	// A failing resolver's reason (broker denial, timeout, missing
+	// keyring entry) is what the operator needs: the $WTMCP_VAULT
+	// fallback must wrap it, not replace it with generic advice
+	// that lists sources the operator has not configured.
+	d, err := NewMultiDecryptor(MultiDecryptorConfig{
+		AnsibleResolver: func(string) ([]byte, error) {
+			return nil, fmt.Errorf("vault password command failed: broker: exit status 1")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	_, err = d.resolveWtmcpPassword()
+	if err == nil {
+		t.Fatal("expected failure")
+	}
+	if !strings.Contains(err.Error(), "no vault password available") {
+		t.Errorf("error must name the missing password, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "vault password command failed: broker: exit status 1") {
+		t.Errorf("error must carry the resolver's reason, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "install pinentry") {
+		t.Errorf("error must not replace the reason with generic advice, got: %v", err)
 	}
 }
 
