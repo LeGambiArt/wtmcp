@@ -75,6 +75,7 @@ type SPNEGORoundTripper struct {
 	next             http.RoundTripper
 	proactiveTimeout time.Duration
 	proactive        bool     // false = reactive-only (skip proactive SPNEGO)
+	keepOnRedirect   bool     // true = keep sending tokens after cross-host redirects
 	skipHosts        sync.Map // hostname -> skipEntry (expiry after TTL)
 }
 
@@ -84,7 +85,36 @@ type SPNEGORoundTripper struct {
 // use 0 for the default (2s). When proactive is false, SPNEGO tokens are
 // only sent after a 401 Negotiate challenge (useful for plugins that auth
 // via SSO/SAML redirects rather than direct Kerberos).
-func NewSPNEGORoundTripper(spn string, next http.RoundTripper, proactiveTimeout time.Duration, proactive bool) http.RoundTripper {
+func NewSPNEGORoundTripper(spn string, next http.RoundTripper, proactiveTimeout time.Duration, proactive bool) *SPNEGORoundTripper {
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	if proactiveTimeout <= 0 {
+		proactiveTimeout = defaultProactiveTimeout
+	}
+	return newSPNEGORoundTripper(spn, next, proactiveTimeout, proactive, false)
+}
+
+// WithKeepTokenOnRedirectWhen applies the cross-host redirect token
+// opt-out only when cond is true: plugins whose SSO flow redirects
+// within the trusted allowed_domains need the Negotiate token to
+// follow the redirect, or the IdP falls back to a password prompt.
+func (s *SPNEGORoundTripper) WithKeepTokenOnRedirectWhen(cond bool) *SPNEGORoundTripper {
+	if cond {
+		s.keepOnRedirect = true
+	}
+	return s
+}
+
+// WithKeepTokenOnRedirect opts out of the cross-host redirect token
+// suppression: the Negotiate token follows redirects into hosts the
+// plugin already lists in allowed_domains.
+func (s *SPNEGORoundTripper) WithKeepTokenOnRedirect() *SPNEGORoundTripper {
+	s.keepOnRedirect = true
+	return s
+}
+
+func newSPNEGORoundTripper(spn string, next http.RoundTripper, proactiveTimeout time.Duration, proactive bool, keepOnRedirect bool) *SPNEGORoundTripper {
 	if next == nil {
 		next = http.DefaultTransport
 	}
@@ -96,6 +126,7 @@ func NewSPNEGORoundTripper(spn string, next http.RoundTripper, proactiveTimeout 
 		next:             next,
 		proactiveTimeout: proactiveTimeout,
 		proactive:        proactive,
+		keepOnRedirect:   keepOnRedirect,
 	}
 }
 
@@ -110,10 +141,14 @@ func NewSPNEGORoundTripper(spn string, next http.RoundTripper, proactiveTimeout 
 func (s *SPNEGORoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	hostname := req.URL.Hostname()
 
-	// Suppress Kerberos tokens after a cross-host redirect.
-	if origin := redirectOriginFromContext(req.Context()); origin != "" && origin != hostname {
-		log.Printf("kerberos: suppressing token for %s (redirected from %s)", hostname, origin) //nolint:gosec // hostname from parsed URL
-		return s.next.RoundTrip(req)
+	// Suppress Kerberos tokens after a cross-host redirect, unless the
+	// plugin opted out (keep_token_on_redirect): its SSO flow redirects
+	// within its own allowed_domains and needs the token to follow.
+	if !s.keepOnRedirect {
+		if origin := redirectOriginFromContext(req.Context()); origin != "" && origin != hostname {
+			log.Printf("kerberos: suppressing token for %s (redirected from %s)", hostname, origin) //nolint:gosec // hostname from parsed URL
+			return s.next.RoundTrip(req)
+		}
 	}
 
 	spn := s.spn

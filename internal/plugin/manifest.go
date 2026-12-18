@@ -199,26 +199,27 @@ type AuthServiceConfig struct {
 	Optional bool `yaml:"optional"`
 	// Token holds a bearer token (type=bearer) or refresh/offline
 	// token (type=refresh_token). Typically set via env var: "${MY_TOKEN}".
-	Token           string                       `yaml:"token"`
-	Header          string                       `yaml:"header"`
-	Prefix          string                       `yaml:"prefix"`
-	Username        string                       `yaml:"username"`
-	Password        string                       `yaml:"password"`
-	SPN             string                       `yaml:"spn"`
-	SPNEGOProactive *bool                        `yaml:"spnego_proactive"`
-	SAMLInit        string                       `yaml:"saml_init"`
-	Scopes          []string                     `yaml:"scopes"`
-	CredentialsFile string                       `yaml:"credentials_file"`
-	TokenFile       string                       `yaml:"token_file"`
-	TokenURL        string                       `yaml:"token_url"`
-	ClientID        string                       `yaml:"client_id"`
-	AppID           string                       `yaml:"app_id"`
-	InstallationID  string                       `yaml:"installation_id"`
-	PrivateKey      string                       `yaml:"private_key"`
-	PrivateKeyFile  string                       `yaml:"private_key_file"`
-	Select          string                       `yaml:"select"`
-	Variants        map[string]AuthServiceConfig `yaml:"variants"`
-	VariantOrder    []string                     `yaml:"-"` // populated from YAML key order
+	Token               string                       `yaml:"token"`
+	Header              string                       `yaml:"header"`
+	Prefix              string                       `yaml:"prefix"`
+	Username            string                       `yaml:"username"`
+	Password            string                       `yaml:"password"`
+	SPN                 string                       `yaml:"spn"`
+	SPNEGOProactive     *bool                        `yaml:"spnego_proactive"`
+	KeepTokenOnRedirect *bool                        `yaml:"keep_token_on_redirect"`
+	SAMLInit            string                       `yaml:"saml_init"`
+	Scopes              []string                     `yaml:"scopes"`
+	CredentialsFile     string                       `yaml:"credentials_file"`
+	TokenFile           string                       `yaml:"token_file"`
+	TokenURL            string                       `yaml:"token_url"`
+	ClientID            string                       `yaml:"client_id"`
+	AppID               string                       `yaml:"app_id"`
+	InstallationID      string                       `yaml:"installation_id"`
+	PrivateKey          string                       `yaml:"private_key"`
+	PrivateKeyFile      string                       `yaml:"private_key_file"`
+	Select              string                       `yaml:"select"`
+	Variants            map[string]AuthServiceConfig `yaml:"variants"`
+	VariantOrder        []string                     `yaml:"-"` // populated from YAML key order
 }
 
 // HTTPServiceConfig declares HTTP proxy settings.
@@ -471,6 +472,7 @@ func cloneTools(tools []ToolDef) []ToolDef {
 
 func cloneAuthServiceConfig(a AuthServiceConfig) AuthServiceConfig {
 	a.SPNEGOProactive = cloneBoolPtr(a.SPNEGOProactive)
+	a.KeepTokenOnRedirect = cloneBoolPtr(a.KeepTokenOnRedirect)
 	a.Scopes = slices.Clone(a.Scopes)
 	a.VariantOrder = slices.Clone(a.VariantOrder)
 	if a.Variants != nil {
