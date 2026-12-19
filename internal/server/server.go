@@ -664,13 +664,21 @@ func registerManagementTools(deps *serverDeps) {
 			}
 			// Plugins whose manifest failed to load have no tools,
 			// but the operator needs to see why they are missing.
-			for name, reason := range mgr.ManifestErrors() {
-				plugins = append(plugins, map[string]any{
-					"name":   name,
-					"status": "invalid",
-					"reason": reason,
-					"tools":  0,
-				})
+			// A profiled connection cannot call or read anything from
+			// them, and the row carries the workdir path and the raw
+			// parse error, so omit them whenever a filter is set (the
+			// same rule as a loaded plugin with no exposed capability).
+			// Operators still see them in the startup log and in
+			// 'wtmcpctl plugins list'.
+			if filter == nil {
+				for name, reason := range mgr.ManifestErrors() {
+					plugins = append(plugins, map[string]any{
+						"name":   name,
+						"status": "invalid",
+						"reason": reason,
+						"tools":  0,
+					})
+				}
 			}
 			data, _ := json.Marshal(plugins)
 			return sanitizedTextResult(string(data)), nil

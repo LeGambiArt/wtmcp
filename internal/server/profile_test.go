@@ -470,3 +470,38 @@ func TestManagementToolsMatchReservedNames(t *testing.T) {
 		t.Fatalf("profile.ManagementTools() = %v, server reserved names = %v", got, reserved)
 	}
 }
+
+// TestPluginListOmitsInvalidPluginsUnderProfile is a regression test for
+// a profiled plugin_list returning rows for plugins whose manifest failed
+// to load, leaking the plugin name, the workdir path and the raw parse
+// error to a connection that cannot call anything from them.
+func TestPluginListOmitsInvalidPluginsUnderProfile(t *testing.T) {
+	mgr := plugin.NewManagerForTest()
+	mgr.SetManifest("alpha", &plugin.Manifest{
+		Name:  "alpha",
+		Tools: []plugin.ToolDef{{Name: "alpha_get", Access: "read", Visibility: "primary"}},
+	})
+	mgr.SetHandle("alpha")
+	mgr.SetManifestError("broken", "/home/op/.config/wtmcp/plugins/broken/plugin.yaml: yaml: line 3")
+
+	srv, _ := New("test", mgr, config.DefaultConfig(), NewToolIndex(mgr, false), nil, nil, nil, nil, true)
+	s := &mcpServerWithInit{srv: srv}
+	s.initialize(t)
+	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plugin_list","arguments":{}}}`
+
+	for name, def := range map[string]config.ProfileDefinition{
+		"deny-all":  {},
+		"allow-all": {Allow: map[string][]string{"*": {".*"}}},
+	} {
+		ctx := profile.WithFilter(context.Background(), buildFilter(t, def))
+		body := s.callToolText(ctx, t, call)
+		if strings.Contains(body, "broken") || strings.Contains(body, "plugin.yaml") {
+			t.Errorf("%s: profiled plugin_list must omit invalid plugins, got: %s", name, body)
+		}
+	}
+
+	body := s.callToolText(context.Background(), t, call)
+	if !strings.Contains(body, "broken") || !strings.Contains(body, `"invalid"`) {
+		t.Errorf("unfiltered plugin_list should still report invalid plugins, got: %s", body)
+	}
+}

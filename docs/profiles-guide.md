@@ -227,7 +227,9 @@ denied for the resolved profile.
 
 `plugin_list` includes a plugin when it has an allowed tool or an exposed
 MCP resource. A resource-only plugin appears with `tools: 0`; a plugin with
-neither capability is omitted for profiled clients. `tool_stats` keeps tool
+neither capability is omitted for profiled clients, and so are plugins whose
+manifest failed to load (operators see those in the startup log and in
+`wtmcpctl plugins list`). `tool_stats` keeps tool
 usage scoped to allowed tools and shows reads of currently registered
 resources, which profiles do not restrict.
 

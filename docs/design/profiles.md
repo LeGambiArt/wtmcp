@@ -955,6 +955,9 @@ in the shipped code it applies to all three:
   registered MCP resource. Plugins with neither are omitted for profiled
   clients. Tool counts reflect only profile-allowed tools, so a resource-only
   plugin appears with zero tools.
+  Plugins whose manifest failed to load (`status: invalid`) are omitted for
+  every profiled client, since their rows carry the workdir path and the raw
+  parse error.
 - **`tool_stats`** — tool usage and totals are scoped to profile-allowed
   tools. Resource rows and totals include currently registered resources,
   including the server-level session resource, because profiles do not
