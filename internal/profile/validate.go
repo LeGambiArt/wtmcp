@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/LeGambiArt/wtmcp/internal/config"
 	"github.com/LeGambiArt/wtmcp/internal/plugin"
@@ -87,9 +88,9 @@ func Validate(loaded *config.ProfileLoadResult, defaultProfile string) []config.
 	return errs
 }
 
-// hasProfiles reports whether any profile definition or rule was loaded,
+// HasProfiles reports whether any profile definition or rule was loaded,
 // i.e. whether a resolver built from loaded would filter tools.
-func hasProfiles(loaded *config.ProfileLoadResult) bool {
+func HasProfiles(loaded *config.ProfileLoadResult) bool {
 	return loaded != nil && (len(loaded.Definitions) > 0 || len(loaded.Rules) > 0)
 }
 
@@ -115,10 +116,56 @@ func CheckTransport(server config.ServerConfig) error {
 // when loaded contains profiles, so offline validation ('wtmcpctl profile
 // check') rejects the same configurations the server refuses to start.
 func ValidateTransport(loaded *config.ProfileLoadResult, server config.ServerConfig) []config.ProfileLoadError {
-	if !hasProfiles(loaded) {
+	if !HasProfiles(loaded) {
 		return nil
 	}
 	if err := CheckTransport(server); err != nil {
+		return []config.ProfileLoadError{{Message: err.Error(), Fatal: true}}
+	}
+	return nil
+}
+
+// misspelledProfilesKey returns the first unknown top-level config key
+// that is within edit distance 2 of "profiles" (e.g. "profile",
+// "profiels"), or "" if there is none.
+func misspelledProfilesKey(unknownKeys []string) string {
+	for _, k := range unknownKeys {
+		if levenshtein(strings.ToLower(k), "profiles") <= 2 {
+			return k
+		}
+	}
+	return ""
+}
+
+// CheckUnprofiledTransport returns an error when no profiles are
+// configured, the transport is streamable-http, and config.yaml has an
+// unknown top-level key that looks like a misspelled "profiles:" heading.
+// That config was meant to filter tools but resolves to no profiles, so
+// every network client would see and call every tool, and the client_auth
+// requirement (CheckTransport) would not apply. Callers invoke it only
+// when no profiles were loaded.
+func CheckUnprofiledTransport(cfg *config.Config) error {
+	if cfg.Server.Transport != config.TransportStreamableHTTP {
+		return nil
+	}
+	key := misspelledProfilesKey(cfg.UnknownKeys)
+	if key == "" {
+		return nil
+	}
+	return fmt.Errorf(
+		"config key %q looks like a misspelled \"profiles:\" section and no profiles are configured; "+
+			"the %s transport would expose every tool to every client: fix or remove the key",
+		key, config.TransportStreamableHTTP)
+}
+
+// ValidateUnprofiledTransport reports CheckUnprofiledTransport's result as
+// a fatal problem when loaded contains no profiles, so 'wtmcpctl profile
+// check' rejects the same configurations the server refuses to start.
+func ValidateUnprofiledTransport(loaded *config.ProfileLoadResult, cfg *config.Config) []config.ProfileLoadError {
+	if HasProfiles(loaded) {
+		return nil
+	}
+	if err := CheckUnprofiledTransport(cfg); err != nil {
 		return []config.ProfileLoadError{{Message: err.Error(), Fatal: true}}
 	}
 	return nil

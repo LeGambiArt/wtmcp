@@ -74,6 +74,12 @@ func profileTransportOptions(cfg *config.Config, resolver *profile.Resolver, pro
 		if profileFlag != "" {
 			log.Printf("WARNING: --profile %q ignored: no profiles configured", profileFlag)
 		}
+		// Shared with 'wtmcpctl profile check'. A misspelled profiles
+		// heading on a network transport would otherwise start with
+		// every tool exposed.
+		if err := profile.CheckUnprofiledTransport(cfg); err != nil {
+			return nil, err
+		}
 		if cfg.Server.Transport == config.TransportStreamableHTTP {
 			// Network clients with no profiles is a legitimate setup, but
 			// it is also what a misconfigured profiles section looks like,

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/LeGambiArt/wtmcp/internal/config"
 )
 
 // captureStdout runs fn and returns what it printed to os.Stdout.
@@ -115,5 +117,31 @@ func TestConfigRewriteRefusesMultiDocument(t *testing.T) {
 				t.Errorf("file was modified:\n%s", got)
 			}
 		})
+	}
+}
+
+// TestProfileCheckFailClosedLineOnlyWithProfiles is a regression test for
+// the report claiming "unmatched agents are DENIED all tools (fail
+// closed)" when no profiles are configured, where the server does not
+// filter at all.
+func TestProfileCheckFailClosedLineOnlyWithProfiles(t *testing.T) {
+	wd := t.TempDir()
+	writeTestFile(t, filepath.Join(wd, "config.yaml"), "read_only: true\n")
+	useCtlWorkdir(t, wd, "")
+
+	out := captureStdout(t, func() { _ = runProfileCheck(profileCheckCmd, nil) })
+	if strings.Contains(out, "fail closed") {
+		t.Errorf("report must not claim fail closed without profiles:\n%s", out)
+	}
+	if !strings.Contains(out, "profiles: not configured") {
+		t.Errorf("report should say profiles are not configured:\n%s", out)
+	}
+
+	loaded := &config.ProfileLoadResult{
+		Definitions: map[string]config.ProfileDefinition{"ro": {}},
+	}
+	out = captureStdout(t, func() { printProfileCheckReport("profiles.d", "", loaded, nil) })
+	if !strings.Contains(out, "fail closed") {
+		t.Errorf("with profiles and no default the report should say fail closed:\n%s", out)
 	}
 }

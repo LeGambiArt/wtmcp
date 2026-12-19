@@ -49,6 +49,11 @@ type Config struct {
 	// file. Load also logs each one; callers that discard log output
 	// (wtmcpctl without --verbose) can report them from here instead.
 	Warnings []string `yaml:"-"`
+
+	// UnknownKeys lists the top-level keys of the config file that wtmcp
+	// does not recognize (sorted). Load warns about each one; callers use
+	// the list to spot e.g. a misspelled "profiles:" heading.
+	UnknownKeys []string `yaml:"-"`
 }
 
 // ProfilesConfig holds global profile settings from config.yaml.
@@ -429,7 +434,8 @@ func Load(configPath, workdir string) (*Config, error) {
 		if err := checkProfilesSection(raw); err != nil {
 			return nil, fmt.Errorf("parse config %s: %w", configPath, err)
 		}
-		for _, k := range unknownTopLevelKeys(raw) {
+		cfg.UnknownKeys = unknownTopLevelKeys(raw)
+		for _, k := range cfg.UnknownKeys {
 			warnf("unknown top-level key %q in %s is ignored", k, configPath)
 		}
 

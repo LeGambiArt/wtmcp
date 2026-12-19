@@ -98,6 +98,7 @@ func runProfileCheck(cmd *cobra.Command, _ []string) error {
 	// Same transport precondition the server enforces at startup. Only
 	// the config file is visible here, not 'wtmcp serve' flag overrides.
 	problems = append(problems, profile.ValidateTransport(loaded, cfg.Server)...)
+	problems = append(problems, profile.ValidateUnprofiledTransport(loaded, cfg)...)
 
 	if withPlugins, _ := cmd.Flags().GetBool("with-plugins"); withPlugins {
 		result, derr := getDiscoveryResult()
@@ -164,9 +165,14 @@ func printProfileCheckReport(profilesDir, defaultProfile string, loaded *config.
 		fmt.Printf("  %s = %s → %s   [%s]\n", field, value, r.Profile, r.File)
 	}
 
-	// Default profile.
+	// Default profile. The fail-closed line only holds when profiles are
+	// configured: with none, the server does not filter at all.
 	fmt.Println()
-	printDefaultLine(defaultProfile)
+	if profile.HasProfiles(loaded) {
+		printDefaultLine(defaultProfile)
+	} else {
+		fmt.Println("profiles: not configured — no filtering, every client can see and call every tool")
+	}
 
 	// Errors and warnings.
 	var errList, warnList []config.ProfileLoadError

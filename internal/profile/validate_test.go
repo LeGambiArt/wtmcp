@@ -280,3 +280,35 @@ func TestManagementTools(t *testing.T) {
 		t.Fatalf("ManagementTools() = %v, want %v", got, want)
 	}
 }
+
+// TestValidateUnprofiledTransport verifies that a config with no profiles,
+// a key that looks like a misspelled "profiles:" heading and the
+// streamable-http transport is fatal, and that nothing else is.
+func TestValidateUnprofiledTransport(t *testing.T) {
+	withProfiles := &config.ProfileLoadResult{
+		Definitions: map[string]config.ProfileDefinition{"p": {}},
+	}
+	for _, tc := range []struct {
+		name      string
+		loaded    *config.ProfileLoadResult
+		transport string
+		unknown   []string
+		wantFatal bool
+	}{
+		{"transposed heading on http", &config.ProfileLoadResult{}, config.TransportStreamableHTTP, []string{"profiels"}, true},
+		{"singular heading on http", &config.ProfileLoadResult{}, config.TransportStreamableHTTP, []string{"profile"}, true},
+		{"capitalized heading on http", &config.ProfileLoadResult{}, config.TransportStreamableHTTP, []string{"Profiles"}, true},
+		{"unrelated key on http", &config.ProfileLoadResult{}, config.TransportStreamableHTTP, []string{"plugins_old"}, false},
+		{"misspelled heading on stdio", &config.ProfileLoadResult{}, config.TransportStdio, []string{"profiels"}, false},
+		{"profiles loaded anyway", withProfiles, config.TransportStreamableHTTP, []string{"profiels"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{UnknownKeys: tc.unknown}
+			cfg.Server.Transport = tc.transport
+			problems := ValidateUnprofiledTransport(tc.loaded, cfg)
+			if got := config.HasFatal(problems); got != tc.wantFatal {
+				t.Fatalf("fatal = %v, want %v (problems: %v)", got, tc.wantFatal, problems)
+			}
+		})
+	}
+}

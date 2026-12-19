@@ -284,3 +284,44 @@ func TestProfileTransportOptionsHTTPClientAuth(t *testing.T) {
 		})
 	}
 }
+
+// TestServeRejectsMisspelledProfilesOnHTTP is a regression test for a
+// config.yaml whose "profiles:" heading is misspelled: the section is
+// ignored with only a warning, no profiles load, and streamable-http
+// started on plain HTTP with every tool exposed and no client_auth check.
+func TestServeRejectsMisspelledProfilesOnHTTP(t *testing.T) {
+	workdir := t.TempDir()
+	profilesDir := filepath.Join(workdir, "policy")
+	if err := os.MkdirAll(profilesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(workdir, "config.yaml")
+	content := "profiels:\n  dir: " + profilesDir + "\nserver:\n  transport: streamable-http\n"
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log.SetOutput(&bytes.Buffer{})
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	cfg, err := config.Load(configPath, workdir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	resolver, err := setupProfiles(cfg, workdir, nil)
+	if err != nil {
+		t.Fatalf("setupProfiles: %v", err)
+	}
+	if resolver.Configured() {
+		t.Fatal("precondition: the misspelled section must leave profiles unconfigured")
+	}
+	_, err = profileTransportOptions(cfg, resolver, "")
+	if err == nil || !strings.Contains(err.Error(), `"profiels"`) {
+		t.Fatalf("expected an error naming the misspelled key, got %v", err)
+	}
+
+	// The same config on stdio only warns (via the unknown-key warning).
+	cfg.Server.Transport = config.TransportStdio
+	if _, err := profileTransportOptions(cfg, resolver, ""); err != nil {
+		t.Fatalf("stdio should not be rejected: %v", err)
+	}
+}

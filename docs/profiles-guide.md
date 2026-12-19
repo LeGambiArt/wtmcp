@@ -117,8 +117,11 @@ Unknown keys inside the `profiles:` section (e.g. a misspelled `dir`) are a
 startup error. Unknown top-level keys in `config.yaml` are logged as
 warnings (and reported by `wtmcpctl profile check`), and the
 `streamable-http` transport warns when it starts with no profiles
-configured, so a misspelled `profiles:` heading does not silently expose
-every tool. `config.yaml` must contain a single YAML document: content
+configured. When no profiles are configured on `streamable-http` and an
+unknown top-level key looks like a misspelled `profiles:` heading (within
+two edits of `profiles`, such as `profile:` or `profiels:`), the server
+refuses to start and `profile check` reports an error, so the typo cannot
+expose every tool to every client. `config.yaml` must contain a single YAML document: content
 after a `---` separator is a startup error, not silently ignored.
 
 ## Profile file format
@@ -358,7 +361,9 @@ correctness).
 
 `profile check` reports `config.yaml` warnings (such as unknown top-level
 keys) alongside the profile problems, so you don't need `--verbose` to
-see them. It also checks the `client_auth: require` rule against the
+see them. When no profiles are configured, the report says so instead of
+showing the fail-closed default line, because the server then does no
+filtering. It also checks the `client_auth: require` rule against the
 transport set in the config file. It reads only the config file, so a
 transport set with a `wtmcp serve` flag (e.g. `--transport`) is not
 checked; the server still enforces the rule at startup. `wtmcp check`
