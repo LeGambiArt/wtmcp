@@ -3,8 +3,10 @@ package transport
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,7 +114,16 @@ func listenHTTP(ctx context.Context, srv *mcpserver.MCPServer, cfg *config.Serve
 			return fmt.Errorf("server TLS: %w", err)
 		}
 		httpServer.TLSConfig = tlsConfig
-		opts = append(opts, mcpserver.WithTLSCert(cfg.TLS.CertFile, cfg.TLS.KeyFile))
+		opts = append(opts,
+			mcpserver.WithTLSCert(cfg.TLS.CertFile, cfg.TLS.KeyFile),
+			// Bind each session to the client certificate that created
+			// it. Without this, any CA-verified client that learns
+			// another agent's Mcp-Session-Id (session IDs also appear in
+			// the server log) can act on that session, e.g. answer its
+			// pending elicitations. mcp-go answers a request from a
+			// different owner with 404.
+			mcpserver.WithSessionOwner(clientCertOwner),
+		)
 		scheme = "https"
 	}
 
@@ -155,6 +166,18 @@ func listenHTTP(ctx context.Context, srv *mcpserver.MCPServer, cfg *config.Serve
 		}
 		return nil
 	}
+}
+
+// clientCertOwner returns the session owner for an HTTP request: the
+// SHA-256 fingerprint of the verified client leaf certificate, or "" when
+// the client presented none. Sessions created without a certificate can
+// thus only be used by requests that also present none.
+func clientCertOwner(r *http.Request) string {
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // ListenURL returns the URL the HTTP server would listen on, for use

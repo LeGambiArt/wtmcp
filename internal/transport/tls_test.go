@@ -243,3 +243,87 @@ func TestListenHTTPmTLS(t *testing.T) {
 		t.Errorf("request without client cert should be refused under client_auth=require")
 	}
 }
+
+// TestListenHTTPSessionBoundToClientCert is a regression test for HTTP
+// sessions being keyed on the Mcp-Session-Id header alone: a second
+// CA-verified client holding another client's session ID could act on
+// that session (e.g. answer its pending elicitation). The session must
+// be usable only with the certificate that created it.
+func TestListenHTTPSessionBoundToClientCert(t *testing.T) {
+	dir := t.TempDir()
+	ca := genCert(t, "test-ca", true, nil, nil)
+	server := genCert(t, "localhost", false, ca, func(c *x509.Certificate) {
+		c.IsCA = false
+		c.DNSNames = []string{"localhost"}
+	})
+	port := freePort(t)
+	cfg := &config.ServerConfig{
+		Transport: config.TransportStreamableHTTP,
+		Host:      "localhost",
+		Port:      port,
+		TLS: &config.ServerTLSConfig{
+			CertFile:   writePEM(t, dir, "server.crt", server.certPEM),
+			KeyFile:    writePEM(t, dir, "server.key", server.keyPEM),
+			CAFile:     writePEM(t, dir, "ca.crt", ca.certPEM),
+			ClientAuth: config.ClientAuthRequire,
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = ListenAndServe(ctx, newTestMCPServer(), cfg, slog.Default(), nil, nil) }()
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(ca.certPEM)
+	clientFor := func(cn string) *http.Client {
+		t.Helper()
+		pair := genCert(t, cn, false, ca, func(c *x509.Certificate) { c.IsCA = false })
+		cert, err := tls.X509KeyPair(pair.certPEM, pair.keyPEM)
+		if err != nil {
+			t.Fatalf("client keypair: %v", err)
+		}
+		return &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: &tls.Config{
+				RootCAs: pool, Certificates: []tls.Certificate{cert},
+			}},
+		}
+	}
+	owner, other := clientFor("owner-bot"), clientFor("other-bot")
+	addr := fmt.Sprintf("https://localhost:%d", port)
+	waitForHealthy(t, owner, addr)
+
+	// post returns the response status and Mcp-Session-Id header.
+	post := func(c *http.Client, sessionID, body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, addr+"/mcp", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if sessionID != "" {
+			req.Header.Set("Mcp-Session-Id", sessionID)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.Header.Get("Mcp-Session-Id")
+	}
+
+	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`
+	status, sessionID := post(owner, "", initReq)
+	if status != http.StatusOK || sessionID == "" {
+		t.Fatalf("initialize: status %d, session %q", status, sessionID)
+	}
+
+	ping := `{"jsonrpc":"2.0","id":2,"method":"ping"}`
+	if status, _ := post(other, sessionID, ping); status != http.StatusNotFound {
+		t.Errorf("another client's request on the session: status %d, want 404", status)
+	}
+	if status, _ := post(owner, sessionID, ping); status != http.StatusOK {
+		t.Errorf("owner's request on its session: status %d, want 200", status)
+	}
+}

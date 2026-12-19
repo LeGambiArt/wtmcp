@@ -376,6 +376,12 @@ does not validate profiles; use `wtmcpctl profile check`.
   no gap between "hidden" and "callable."
 - **Verified identity only** — `client_auth: require` is mandatory with
   profiles on HTTP, so identity cannot be spoofed by omitting a cert.
+- **Sessions are bound to the client certificate** — with TLS enabled,
+  each HTTP session records the SHA-256 fingerprint of the client
+  certificate that created it. A request on that session from a
+  different certificate gets 404, so knowing another agent's
+  `Mcp-Session-Id` does not let a client act on its session (for
+  example, answer its pending write confirmations).
 - **Deny takes precedence** within a profile, guarding against overly
   broad `allow` patterns.
 - **Exact identity matching** eliminates the unescaped-`.` regex
