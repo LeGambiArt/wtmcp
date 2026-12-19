@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 
@@ -118,6 +119,26 @@ func profileTransportOptions(cfg *config.Config, resolver *profile.Resolver, pro
 			return profile.WithFilter(ctx, filter)
 		}),
 	}, nil
+}
+
+// warnForcedStdio tells the operator on w (stderr) when the bare 'wtmcp'
+// command, which always runs on stdio, overrides a config.yaml set up for
+// streamable-http with profiles while no profile is selected for stdio.
+// Stdio has no client identity, so in that case every tool is visible.
+// This is allowed (a local MCP client can share the workdir with an HTTP
+// deployment), but it must not be silent: the server log goes to a file
+// and stdout carries the MCP protocol.
+func warnForcedStdio(w io.Writer, configTransport string, resolver *profile.Resolver, profileFlag string) {
+	if configTransport != config.TransportStreamableHTTP || !resolver.Configured() ||
+		profileFlag != "" || resolver.DefaultProfile() != "" {
+		return
+	}
+	msg := fmt.Sprintf("WARNING: config.yaml sets server.transport: %s with profiles, but 'wtmcp' without "+
+		"a subcommand runs on stdio with no profile selected, so every tool is visible. "+
+		"Use 'wtmcp serve' for the configured transport, or set profiles.default or --profile "+
+		"to restrict this stdio session.", config.TransportStreamableHTTP)
+	fmt.Fprintln(w, msg) //nolint:errcheck // best-effort notice on stderr
+	log.Print(msg)
 }
 
 // resolveStdioFilter selects the tool filter for the stdio transport. The

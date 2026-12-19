@@ -327,6 +327,13 @@ defined, startup fails.
 > fail-closed. Consider `--read-only` as an orthogonal, always-on guard
 > for stdio sessions.
 
+`wtmcp` without a subcommand always runs on stdio, even when
+`config.yaml` sets `server.transport: streamable-http`. If that config has
+profiles and no profile is selected for stdio, wtmcp prints a warning to
+stderr (in addition to the server log) saying that every tool is visible.
+Run `wtmcp serve` to use the configured transport, or set
+`profiles.default` / `--profile` to restrict the stdio session.
+
 ## Validation and debugging (`wtmcpctl profile`)
 
 Validate and inspect your configuration offline, without starting the

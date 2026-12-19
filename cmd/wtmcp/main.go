@@ -399,6 +399,9 @@ func run(forceStdio bool) error {
 			cfg.Server.Port = portFlag
 		}
 	} else {
+		// The log goes to a file here, so a config set up for network
+		// agents with profiles would otherwise lose them silently.
+		warnForcedStdio(os.Stderr, cfg.Server.Transport, resolver, profileFlag)
 		cfg.Server.Transport = config.TransportStdio
 	}
 

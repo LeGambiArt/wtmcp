@@ -325,3 +325,38 @@ func TestServeRejectsMisspelledProfilesOnHTTP(t *testing.T) {
 		t.Fatalf("stdio should not be rejected: %v", err)
 	}
 }
+
+// TestWarnForcedStdio is a regression test for the bare 'wtmcp' command
+// overriding a streamable-http + profiles config with stdio, exposing
+// every tool, with the only notice in the log file. The warning must reach
+// stderr in exactly that case and stay quiet otherwise.
+func TestWarnForcedStdio(t *testing.T) {
+	unconfigured, err := profile.NewResolver("", &config.ProfileLoadResult{})
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	for _, tc := range []struct {
+		name        string
+		transport   string
+		resolver    *profile.Resolver
+		profileFlag string
+		wantWarn    bool
+	}{
+		{"http config with profiles, no profile selected", config.TransportStreamableHTTP, newTestResolver(t, ""), "", true},
+		{"profiles.default set", config.TransportStreamableHTTP, newTestResolver(t, "read-only"), "", false},
+		{"--profile set", config.TransportStreamableHTTP, newTestResolver(t, ""), "read-only", false},
+		{"stdio config", config.TransportStdio, newTestResolver(t, ""), "", false},
+		{"no profiles configured", config.TransportStreamableHTTP, unconfigured, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log.SetOutput(&bytes.Buffer{})
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			var stderr bytes.Buffer
+			warnForcedStdio(&stderr, tc.transport, tc.resolver, tc.profileFlag)
+			got := strings.Contains(stderr.String(), "every tool is visible")
+			if got != tc.wantWarn {
+				t.Fatalf("warned = %v, want %v; stderr: %q", got, tc.wantWarn, stderr.String())
+			}
+		})
+	}
+}
