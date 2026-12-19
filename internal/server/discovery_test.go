@@ -116,6 +116,11 @@ func TestDiscoveryToolSearchRegistered(t *testing.T) {
 		t.Error("tool_search should have a description")
 	}
 
+	// Without profiles the description advertises the category summary.
+	if !strings.Contains(ts.Tool.Description, "Available tool categories") {
+		t.Errorf("tool_search description should include category summary without profiles, got: %q", ts.Tool.Description)
+	}
+
 	// Verify read-only annotation
 	if ts.Tool.Annotations.ReadOnlyHint == nil || !*ts.Tool.Annotations.ReadOnlyHint {
 		t.Error("tool_search should be marked read-only")
