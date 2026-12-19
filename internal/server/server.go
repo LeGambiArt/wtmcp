@@ -564,12 +564,15 @@ func registerDisabledPluginTools(srv *mcpserver.MCPServer, disabled map[string]p
 			if dp.Manifest.IsUserPlugin {
 				prefix = "[DISABLED] [user plugin]"
 			}
+			// The reason is often error text written by the plugin
+			// handler (init, list_resources), so scrub secrets before it
+			// reaches the description or the stub's call result.
+			reason := auditor.ScrubErrorText(dp.Reason)
 			tool.Description = fmt.Sprintf(
 				"%s %s — after fixing, run plugin_reload(name=\"%s\") to enable.\n\n---\n\n%s",
-				prefix, sanitizeContent(dp.Reason), pluginName, sanitizeContent(toolDef.Description),
+				prefix, sanitizeContent(reason), pluginName, sanitizeContent(toolDef.Description),
 			)
 
-			reason := auditor.ScrubErrorText(dp.Reason)
 			name := pluginName
 
 			// Recording ownership also makes profile allow/deny rules that
@@ -645,7 +648,7 @@ func registerManagementTools(deps *serverDeps) {
 					plugins = append(plugins, map[string]any{
 						"name":             name,
 						"status":           "disabled",
-						"reason":           dp.Reason,
+						"reason":           auditor.ScrubErrorText(dp.Reason),
 						"credential_group": manifest.CredentialGroup,
 						"tools":            total,
 					})
