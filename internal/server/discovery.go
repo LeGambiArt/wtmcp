@@ -58,16 +58,18 @@ func registerToolSearch(srv *mcpserver.MCPServer, index *ToolIndex, excludeWrite
 				limit = int(mr)
 			}
 
-			results := index.Search(query, pluginFilter, limit, excludeWrite)
-
 			// Filter results by the connection's profile so an agent does
 			// not discover tools it cannot call. tool_search itself is
-			// exempt, but its *results* are still filtered.
+			// exempt, but its *results* are still filtered. The filter
+			// runs inside the search, before the limit is applied, so
+			// denied tools cannot crowd allowed matches out of the result.
+			var keep func(ToolEntry) bool
 			if filter := profile.FilterFromContext(ctx); filter != nil {
-				results = filterCopy(results, func(r ToolEntry) bool {
+				keep = func(r ToolEntry) bool {
 					return filter.IsAllowed(r.Plugin, r.Name)
-				})
+				}
 			}
+			results := index.SearchFunc(query, pluginFilter, limit, excludeWrite, keep)
 
 			out := make([]searchResult, len(results))
 			for i, r := range results {

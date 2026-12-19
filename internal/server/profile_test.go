@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -503,5 +504,54 @@ func TestPluginListOmitsInvalidPluginsUnderProfile(t *testing.T) {
 	body := s.callToolText(context.Background(), t, call)
 	if !strings.Contains(body, "broken") || !strings.Contains(body, `"invalid"`) {
 		t.Errorf("unfiltered plugin_list should still report invalid plugins, got: %s", body)
+	}
+}
+
+// TestToolSearchProfileFilterBeforeLimit is a regression test for the
+// profile filter running after Search's limit clamp: denied tools that
+// scored higher used up the result slots, so a restricted agent got no
+// results although allowed matches existed.
+func TestToolSearchProfileFilterBeforeLimit(t *testing.T) {
+	mgr := plugin.NewManagerForTest()
+	var hidden []plugin.ToolDef
+	for i := range 10 {
+		// "report" in both name and description scores above the
+		// allowed tools, which match it only in the description.
+		hidden = append(hidden, plugin.ToolDef{
+			Name: fmt.Sprintf("hidden_report_%d", i), Description: "report", Access: "read",
+		})
+	}
+	mgr.SetManifest("hidden", &plugin.Manifest{Name: "hidden", Tools: hidden})
+	mgr.SetHandle("hidden")
+	mgr.SetManifest("open", &plugin.Manifest{
+		Name: "open",
+		Tools: []plugin.ToolDef{
+			{Name: "open_one", Description: "weekly report", Access: "read"},
+			{Name: "open_two", Description: "daily report", Access: "read"},
+		},
+	})
+	mgr.SetHandle("open")
+
+	srv, _ := New("test", mgr, config.DefaultConfig(), NewToolIndex(mgr, false), nil, nil, nil, nil, true)
+	s := &mcpServerWithInit{srv: srv}
+	s.initialize(t)
+	ctx := profile.WithFilter(context.Background(), buildFilter(t, config.ProfileDefinition{
+		Allow: map[string][]string{"open": {".*"}},
+	}))
+
+	body := s.callToolText(ctx, t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":"report"}}}`)
+	var results []struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal([]byte(body), &results); err != nil {
+		t.Fatalf("unmarshal tool_search: %v: %s", err, body)
+	}
+	var names []string
+	for _, r := range results {
+		names = append(names, r.Name)
+	}
+	slices.Sort(names)
+	if want := []string{"open_one", "open_two"}; !slices.Equal(names, want) {
+		t.Errorf("tool_search under profile = %v, want %v", names, want)
 	}
 }

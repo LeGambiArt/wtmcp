@@ -103,6 +103,13 @@ func (idx *ToolIndex) Rebuild(mgr *plugin.Manager) {
 // filter. Query is capped at maxQueryLen characters and maxQueryTerms
 // terms. maxResults is clamped to [1, maxResultsCap].
 func (idx *ToolIndex) Search(query, pluginFilter string, limit int, excludeWrite bool) []ToolEntry {
+	return idx.SearchFunc(query, pluginFilter, limit, excludeWrite, nil)
+}
+
+// SearchFunc is Search with an extra keep predicate (nil keeps every
+// entry). keep runs before scoring and the limit clamp, so entries it
+// rejects never take a result slot from entries it accepts.
+func (idx *ToolIndex) SearchFunc(query, pluginFilter string, limit int, excludeWrite bool, keep func(ToolEntry) bool) []ToolEntry {
 	if len(query) > maxQueryLen {
 		query = truncateUTF8(query, maxQueryLen)
 	}
@@ -137,6 +144,9 @@ func (idx *ToolIndex) Search(query, pluginFilter string, limit int, excludeWrite
 			continue
 		}
 		if excludeWrite && entry.Access != "read" {
+			continue
+		}
+		if keep != nil && !keep(entry) {
 			continue
 		}
 

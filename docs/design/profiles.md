@@ -986,25 +986,22 @@ agent cannot use.)
 
 The `tool_search` tool uses `ToolIndex.Search()`, which operates on
 its own index separate from mcp-go's tool list, so it must apply the
-profile filter to its own results.
+profile filter itself. The filter is passed into the search as a keep
+predicate, so it runs before scoring and the `max_results` clamp, like
+the read-only `excludeWrite` check. Filtering after the clamp would let
+denied tools that score higher use up the result slots and hide allowed
+matches.
 
 ```go
 // In registerToolSearch (internal/server/discovery.go):
 
 srv.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-    // ... existing search logic ...
-    results := index.Search(query, pluginFilter, limit, excludeWrite)
-
-    // Filter results by profile
+    // ... argument parsing ...
+    var keep func(ToolEntry) bool
     if filter := profile.FilterFromContext(ctx); filter != nil {
-        var filtered []ToolEntry
-        for _, r := range results {
-            if filter.IsAllowed(r.Plugin, r.Name) {
-                filtered = append(filtered, r)
-            }
-        }
-        results = filtered
+        keep = func(r ToolEntry) bool { return filter.IsAllowed(r.Plugin, r.Name) }
     }
+    results := index.SearchFunc(query, pluginFilter, limit, excludeWrite, keep)
 
     // ... marshal and return ...
 })
