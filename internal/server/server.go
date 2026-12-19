@@ -132,7 +132,7 @@ func (m *ToolOwnerMap) removeTools(toolNames ...string) {
 // stored in the request context (set by the identity context func) and
 // keeps only the tools that filter allows. When no filter is present
 // (no profiles configured), it returns the tools unchanged.
-func newToolFilter(toolOwners *ToolOwnerMap) mcpserver.ToolFilterFunc {
+func newToolFilter(toolOwners *ToolOwnerMap, index *ToolIndex) mcpserver.ToolFilterFunc {
 	return func(ctx context.Context, tools []mcp.Tool) []mcp.Tool {
 		filter := profile.FilterFromContext(ctx)
 		if filter == nil {
@@ -140,9 +140,19 @@ func newToolFilter(toolOwners *ToolOwnerMap) mcpserver.ToolFilterFunc {
 		}
 		allowed := make([]mcp.Tool, 0, len(tools))
 		for _, tool := range tools {
-			if filter.IsAllowed(toolOwners.owner(tool.Name), tool.Name) {
-				allowed = append(allowed, tool)
+			if !filter.IsAllowed(toolOwners.owner(tool.Name), tool.Name) {
+				continue
 			}
+			// The registered tool_search description lists every
+			// indexed tool. Rewrite this connection's copy so the
+			// catalog only names tools its profile allows; the
+			// stored registration is not modified.
+			if tool.Name == "tool_search" && index != nil {
+				tool.Description = toolSearchDescription(index, func(e ToolEntry) bool {
+					return filter.IsAllowed(e.Plugin, e.Name)
+				})
+			}
+			allowed = append(allowed, tool)
 		}
 		return allowed
 	}
@@ -211,7 +221,7 @@ func New(version string, manager *plugin.Manager, cfg *config.Config, index *Too
 		// It is inert unless a *profile.Filter is present in the request
 		// context (set by the identity context func) — so with no
 		// profiles configured, behavior is unchanged.
-		mcpserver.WithToolFilter(newToolFilter(toolOwners)),
+		mcpserver.WithToolFilter(newToolFilter(toolOwners, index)),
 	}
 	if cfg.Security.ElicitationEnabled() {
 		opts = append(opts, mcpserver.WithElicitation())

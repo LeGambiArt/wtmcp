@@ -555,3 +555,86 @@ func TestToolSearchProfileFilterBeforeLimit(t *testing.T) {
 		t.Errorf("tool_search under profile = %v, want %v", names, want)
 	}
 }
+
+// TestToolSearchCatalogScopedPerConnection checks that the tool_search
+// category summary is rewritten per connection: a profiled agent sees only
+// the plugins and tools its profile allows, an unprofiled one sees the full
+// catalog, and the stored registration keeps the full catalog. Previously
+// the summary was dropped for every connection whenever profiles were
+// configured.
+func TestToolSearchCatalogScopedPerConnection(t *testing.T) {
+	mgr := plugin.NewManagerForTest()
+	mgr.SetManifest("alpha", &plugin.Manifest{
+		Name: "alpha",
+		Tools: []plugin.ToolDef{
+			{Name: "alpha_search", Description: "Search", Access: "read", Visibility: "primary"},
+			{Name: "alpha_secret_export", Description: "Export", Access: "read"},
+		},
+	})
+	mgr.SetHandle("alpha")
+	mgr.SetManifest("beta", &plugin.Manifest{
+		Name:  "beta",
+		Tools: []plugin.ToolDef{{Name: "beta_run", Description: "Run", Access: "read"}},
+	})
+	mgr.SetHandle("beta")
+
+	srv, _ := New("test", mgr, config.DefaultConfig(), NewToolIndex(mgr, false), nil, nil, nil, nil, true)
+	s := &mcpServerWithInit{srv: srv}
+	s.initialize(t)
+
+	description := func(ctx context.Context) string {
+		t.Helper()
+		resp := srv.HandleMessage(ctx, json.RawMessage(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`))
+		r, ok := resp.(mcp.JSONRPCResponse)
+		if !ok {
+			t.Fatalf("tools/list: expected JSONRPCResponse, got %T", resp)
+		}
+		b, _ := json.Marshal(r.Result)
+		var parsed struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"tools"`
+		}
+		if err := json.Unmarshal(b, &parsed); err != nil {
+			t.Fatalf("unmarshal tools/list: %v", err)
+		}
+		for _, tl := range parsed.Tools {
+			if tl.Name == "tool_search" {
+				return tl.Description
+			}
+		}
+		t.Fatalf("tool_search not listed: %s", b)
+		return ""
+	}
+
+	restricted := description(profile.WithFilter(context.Background(), buildFilter(t, config.ProfileDefinition{
+		Allow: map[string][]string{"alpha": {"alpha_search"}},
+	})))
+	if !strings.Contains(restricted, "Available tool categories") || !strings.Contains(restricted, "alpha_search") {
+		t.Errorf("restricted catalog should list its allowed tool, got: %q", restricted)
+	}
+	if !strings.Contains(restricted, "alpha (1 tools)") {
+		t.Errorf("restricted catalog should count only allowed tools, got: %q", restricted)
+	}
+	for _, hidden := range []string{"alpha_secret_export", "beta"} {
+		if strings.Contains(restricted, hidden) {
+			t.Errorf("restricted catalog leaked %q: %q", hidden, restricted)
+		}
+	}
+
+	denyAll := description(profile.WithFilter(context.Background(), buildFilter(t, config.ProfileDefinition{})))
+	if strings.Contains(denyAll, "Available tool categories") {
+		t.Errorf("deny-all catalog should be omitted, got: %q", denyAll)
+	}
+
+	full := description(context.Background())
+	for _, name := range []string{"alpha_secret_export", "beta_run"} {
+		if !strings.Contains(full, name) {
+			t.Errorf("unprofiled catalog should list %q, got: %q", name, full)
+		}
+	}
+	if stored := srv.ListTools()["tool_search"].Tool.Description; stored != full {
+		t.Errorf("stored registration changed: %q, want %q", stored, full)
+	}
+}

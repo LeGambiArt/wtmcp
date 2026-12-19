@@ -24,8 +24,9 @@
 >   unexported. See §4.
 > - **Broader output filtering** — profile filtering is applied not only
 >   to `tool_search` results but also to the `plugin_list` and
->   `tool_stats` output, and the static `tool_search` description drops
->   its global catalog summary when profiles are active. See §5.
+>   `tool_stats` output, and the `tool_search` catalog summary is
+>   rewritten per connection to list only the tools its profile allows.
+>   See §5.
 > - **stdio default fallback** — the stdio `--profile` flag falls back to
 >   `profiles.default`; with neither set, filtering stays inert (all
 >   tools visible — fail-open). See §7.
@@ -962,12 +963,14 @@ in the shipped code it applies to all three:
   tools. Resource rows and totals include currently registered resources,
   including the server-level session resource, because profiles do not
   restrict resources.
-- **`tool_search` description** — the static tool description normally
-  includes a global category/catalog summary of available tools. That
-  description is registered once and cannot be filtered per connection, so
-  when profiles are active (`ToolIndex.SetProfilesActive(true)`) the
-  summary is **omitted** entirely to avoid leaking tool names to every
-  agent regardless of profile.
+- **`tool_search` description** — the description includes a
+  category/catalog summary of available tools. The registered copy carries
+  the full catalog; for a connection with a profile, `newToolFilter`
+  rewrites the description in the per-request `tools/list` output (mcp-go
+  passes the filter a copy of each tool) so the summary covers only the
+  plugins and tools that profile allows. A profile that allows no plugin
+  tool gets the description without a summary. The stored registration is
+  not modified, so unprofiled connections still see the full catalog.
 
 A nil filter (no profiles configured) leaves all of the above unfiltered,
 preserving current behavior.
@@ -1340,9 +1343,8 @@ TLS client certificates provide identity. For stdio transport:
   file rejection, symlink rejection, size cap) — §1.
 - `ServerTLSConfig.Validate` internal-consistency checks — §2.
 - Non-loopback bind warning when clients are not authenticated — Security §.
-- Profile-filtered output for `plugin_list` and `tool_stats`, and
-  omission of the `tool_search` catalog summary when profiles are active
-  — §5.
+- Profile-filtered output for `plugin_list` and `tool_stats`, and a
+  per-connection `tool_search` catalog summary — §5.
 - stdio `--profile` → `profiles.default` fallback — §7.
 
 **Proposed follow-on tooling.** Certificate generation and cert↔rule
@@ -1364,8 +1366,8 @@ mapping maintenance (including reviving the `wtmcpctl agent enable
 | `internal/transport/transport.go` | Add TLS config, `buildServerTLS`, `WithHTTPContextFunc` wiring |
 | `internal/server/server.go` | Add single `WithToolFilter` to `New()` via `newToolFilter` (`ToolOwnerMap.owner` stayed unexported); profile-filter `plugin_list`/`tool_stats` output; keep tool ownership in step with reload |
 | `internal/server/discovery.go` | Filter `tool_search` results by profile |
-| `internal/server/toolindex.go` | Add `SetProfilesActive`/`ProfilesActive` so `tool_search` drops its catalog summary when profiles are active |
-| `cmd/wtmcp/main.go` | Add `--profile` flag; wire `setupProfiles`/`profileTransportOptions`; `SetProfilesActive` |
+| `internal/server/toolindex.go` | Add `CategorySummaryFunc`/`SearchFunc` so the `tool_search` catalog and results are scoped to the connection's profile |
+| `cmd/wtmcp/main.go` | Add `--profile` flag; wire `setupProfiles`/`profileTransportOptions` |
 | `cmd/wtmcp/profiles.go` | New: `setupProfiles`, `profileTransportOptions`, `resolveStdioFilter`, `httpProfileContextFunc` |
 | `cmd/wtmcpctl/profile.go` | New: `profile check`, `profile list`, `profile test` subcommands |
 | `cmd/wtmcpctl/main.go` | Register `profileCmd` |

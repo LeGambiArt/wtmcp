@@ -11,23 +11,30 @@ import (
 	"github.com/LeGambiArt/wtmcp/internal/profile"
 )
 
+const toolSearchBaseDescription = "Search for available tools by keyword. Returns tool " +
+	"names, descriptions, and parameter schemas. Found tools can be " +
+	"called directly by name."
+
+// toolSearchDescription builds the tool_search description: the base text
+// plus a category summary of the indexed tools keep accepts (nil keeps
+// every tool). The summary is left out when no tool is accepted.
+func toolSearchDescription(index *ToolIndex, keep func(ToolEntry) bool) string {
+	summary := index.CategorySummaryFunc(keep)
+	if summary == "" {
+		return toolSearchBaseDescription
+	}
+	return toolSearchBaseDescription + "\n\nAvailable tool categories:\n" + summary
+}
+
 // registerToolSearch adds the tool_search meta-tool for discovering
 // tools by keyword. Useful in both full and progressive modes.
+//
+// The registered description carries the unfiltered category summary.
+// For a connection with a profile, newToolFilter replaces it with a
+// summary of the tools that profile allows, so the catalog never names
+// a tool the agent cannot call.
 func registerToolSearch(srv *mcpserver.MCPServer, index *ToolIndex, excludeWrite bool) {
-	description := "Search for available tools by keyword. Returns tool " +
-		"names, descriptions, and parameter schemas. Found tools can be " +
-		"called directly by name."
-
-	// The category summary is a single global string baked into the tool
-	// description, so it cannot be filtered per connection. When profiles
-	// are active it would advertise tool names and counts a restricted
-	// agent may not call, so omit it; agents still discover their allowed
-	// tools via primary tools/list entries and keyword searches (whose
-	// results are profile-filtered below). Without profiles there is
-	// nothing to hide, so keep the summary as a discovery aid.
-	if !index.ProfilesActive() {
-		description += "\n\nAvailable tool categories:\n" + index.CategorySummary()
-	}
+	description := toolSearchDescription(index, nil)
 
 	tool := mcp.NewTool("tool_search",
 		mcp.WithDescription(description),

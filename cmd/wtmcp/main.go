@@ -362,17 +362,14 @@ func run(forceStdio bool) error {
 		log.Println("WARNING: binary built without sandbox support — plugins run without OS-level isolation. This mode is intended for development and debugging only.")
 	}
 
-	// Load and validate agent profiles before the server is built: the
-	// tool_search description drops its global category summary when
-	// profiles are active, so the index must know before New registers
-	// the tool. Transport-dependent validation (client_auth) happens
-	// later, after CLI flag overrides, via profileTransportOptions.
-	// Discovery has finished, so plugin references can be checked too.
+	// Load and validate agent profiles before the server is built.
+	// Transport-dependent validation (client_auth) happens later, after
+	// CLI flag overrides, via profileTransportOptions. Discovery has
+	// finished, so plugin references can be checked too.
 	resolver, err := setupProfiles(cfg, wd, mgr)
 	if err != nil {
 		return err
 	}
-	index.SetProfilesActive(resolver.Configured())
 
 	srv, toolOwners := server.New(Version, mgr, cfg, index, collector, auditor, pluginRL, framer, sandbox.Built())
 

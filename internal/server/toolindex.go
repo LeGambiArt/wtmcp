@@ -57,29 +57,6 @@ type ToolIndex struct {
 	mu       sync.RWMutex
 	entries  []ToolEntry
 	readOnly bool
-
-	// profilesActive reports whether agent profiles are configured. When
-	// true, the tool_search description omits the global category summary,
-	// since that summary (per-plugin tool counts and example tool names)
-	// cannot be filtered per connection and would otherwise reveal tools a
-	// restricted agent may not call.
-	profilesActive bool
-}
-
-// SetProfilesActive records whether agent profiles are configured. It
-// must be called before the tool_search tool is registered (i.e. before
-// server.New) so its description reflects the setting.
-func (idx *ToolIndex) SetProfilesActive(active bool) {
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	idx.profilesActive = active
-}
-
-// ProfilesActive reports whether agent profiles are configured.
-func (idx *ToolIndex) ProfilesActive() bool {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	return idx.profilesActive
 }
 
 // NewToolIndex builds the index from loaded plugin manifests.
@@ -219,12 +196,22 @@ func (idx *ToolIndex) Get(name string) (ToolEntry, bool) {
 // CategorySummary returns a compact per-plugin summary string for
 // embedding in the tool_search description.
 func (idx *ToolIndex) CategorySummary() string {
+	return idx.CategorySummaryFunc(nil)
+}
+
+// CategorySummaryFunc is CategorySummary restricted to the entries keep
+// accepts (nil keeps every entry). A plugin with no accepted entry is
+// left out, so the summary reveals neither its name nor its tool count.
+func (idx *ToolIndex) CategorySummaryFunc(keep func(ToolEntry) bool) string {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
 	plugins := make(map[string][]string)
 	var pluginOrder []string
 	for _, entry := range idx.entries {
+		if keep != nil && !keep(entry) {
+			continue
+		}
 		if _, seen := plugins[entry.Plugin]; !seen {
 			pluginOrder = append(pluginOrder, entry.Plugin)
 		}
@@ -234,7 +221,7 @@ func (idx *ToolIndex) CategorySummary() string {
 	// Track which plugins are disabled (any disabled tool marks the plugin).
 	disabledPlugins := make(map[string]bool)
 	for _, entry := range idx.entries {
-		if entry.Disabled {
+		if entry.Disabled && (keep == nil || keep(entry)) {
 			disabledPlugins[entry.Plugin] = true
 		}
 	}
