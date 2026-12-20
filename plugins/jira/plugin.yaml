@@ -446,7 +446,7 @@ tools:
       field_type:
         type: string
         default: "auto"
-        description: "Type: text, number, select, multi-select, version, user, or auto"
+        description: "Type: text, number, select, multi-select, version, user, multi-user, or auto. multi-user takes comma-separated accountIds/usernames for multi-user picker fields"
       dry_run:
         type: boolean
         default: true
