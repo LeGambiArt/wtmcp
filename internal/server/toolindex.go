@@ -283,14 +283,13 @@ func buildEntries(mgr *plugin.Manager, readOnly bool) []ToolEntry {
 		}
 
 		for _, tool := range manifest.Tools {
-			// Reserved management names are never registered for a plugin
-			// (see registerPluginTools), so they must not be indexed either:
-			// profiles exempt these names, and tool_search would otherwise
-			// reveal the plugin's definition to every connection.
-			if excludedTools[tool.Name] {
-				continue
-			}
-			if readOnly && !tool.IsReadOnly() {
+			// The index must apply the SAME manifest-local eligibility
+			// checks as tool registration: a tool skipped at
+			// registration (schema construction/compilation) must not
+			// be advertised by tool_search, or the model calls a name
+			// tools/call cannot serve.
+			if _, ok, err := checkToolEligible(tool, false, readOnly); !ok {
+				_ = err // the registration path logs the reason
 				continue
 			}
 

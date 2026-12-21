@@ -62,6 +62,9 @@ type Manager struct {
 	// onStarted is the server's cold-start completion hook, set via
 	// OnPluginStarted before the first dispatch; see notifyPluginStarted.
 	onStarted func(name string, h *Handle)
+	// onFlightDone fires once per cold-start flight (including
+	// flights that started nothing), set via OnColdFlightDone.
+	onFlightDone func()
 	// vaultEnvFiles holds the value of WTMCP_VAULT_PASSWORD_FILE (a
 	// file path), snapshotted at construction: the resolver consumes
 	// and unsets it on first read, so at sanitize time it is gone

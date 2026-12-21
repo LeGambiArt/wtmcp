@@ -415,6 +415,18 @@ func run(forceStdio bool) error {
 	if auditLogFile == "" {
 		auditLogFile = filepath.Join(wd, "logs", "audit.log")
 	}
+	// Resolve the effective transport before the audit guard below:
+	// the CLI flag and forced-stdio mode change it, and the guard
+	// must see the same value the transport will use. The configured
+	// transport is kept for warnForcedStdio, which exists to warn
+	// that a config written for network agents is being forced to
+	// stdio.
+	configuredTransport := cfg.Server.Transport
+	if forceStdio {
+		cfg.Server.Transport = config.TransportStdio
+	} else if transportFlag != "" {
+		cfg.Server.Transport = transportFlag
+	}
 	auditStdout := cfg.Audit.Stdout
 	if auditStdout && cfg.Server.Transport == "stdio" {
 		// The audit log carries verbatim vault failure reasons (broker
@@ -483,17 +495,14 @@ func run(forceStdio bool) error {
 		// Post-load: swap tools for plugins that failed to start
 		// from normal registrations to [DISABLED] stubs, register
 		// plugin-provided resources, and rebuild the tool index.
-		server.SwapStartFailedTools(srv, mgr, cfg, auditor, toolOwners)
-		server.RegisterPluginResources(srv, mgr, collector)
-		index.Rebuild(mgr)
+		server.ReconcileStartupRegistrations(srv, mgr, cfg, index, collector, auditor, toolOwners)
 		log.Printf("all plugins loaded (%d)", len(mgr.LoadedPlugins()))
 	}()
 
-	// Apply CLI flag overrides for serve command.
+	// Apply CLI flag overrides for serve command. The transport
+	// itself was already resolved before the audit guard; host and
+	// port apply here.
 	if !forceStdio {
-		if transportFlag != "" {
-			cfg.Server.Transport = transportFlag
-		}
 		if hostFlag != "" {
 			cfg.Server.Host = hostFlag
 		}
@@ -503,8 +512,7 @@ func run(forceStdio bool) error {
 	} else {
 		// The log goes to a file here, so a config set up for network
 		// agents with profiles would otherwise lose them silently.
-		warnForcedStdio(os.Stderr, cfg.Server.Transport, resolver, profileFlag)
-		cfg.Server.Transport = config.TransportStdio
+		warnForcedStdio(os.Stderr, configuredTransport, resolver, profileFlag)
 	}
 
 	if err := cfg.Server.Validate(); err != nil {

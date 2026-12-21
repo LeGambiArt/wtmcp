@@ -58,7 +58,7 @@ func coldServer(t *testing.T, resolve func(string) ([]byte, error)) *coldServerF
 // load options, so a test can install the REAL config resolver
 // chain (config.ResolveVaultPassword) instead of an injected
 // resolver — the command source then actually execs.
-func coldServerOpts(t *testing.T, opts config.EnvLoadOptions) *coldServerFixture {
+func coldServerOpts(t *testing.T, opts config.EnvLoadOptions, extraManifests ...map[string]string) *coldServerFixture {
 	t.Helper()
 	dir := t.TempDir()
 	envDir := filepath.Join(dir, "env.d")
@@ -102,6 +102,20 @@ tools:
 	mgr := plugin.NewManager(auth.NewRegistry(), proxy.New(nil, cfg.Plugins.MaxMessageSize, cfg.HTTP.Timeout),
 		cache.NewMemoryStore(), cfg, nil, nil, "", dir, envDir, opts, "")
 
+	for _, extra := range extraManifests {
+		for name, manifest := range extra {
+			pluginDir := filepath.Join(dir, name)
+			if err := os.MkdirAll(pluginDir, 0o755); err != nil { //nolint:gosec // test dir
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pluginDir, "handler.sh"), []byte(echoHandler), 0o755); err != nil { //nolint:gosec // test handler must be executable
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pluginDir, "plugin.yaml"), []byte(manifest), 0o644); err != nil { //nolint:gosec // test config
+				t.Fatal(err)
+			}
+		}
+	}
 	if err := mgr.Discover([]string{dir}, ""); err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -648,6 +662,68 @@ func TestColdStart_RefreshesRegistrations(t *testing.T) {
 	}
 }
 
+// TestColdStart_FailureStubsWholeDependencyChain pins the chain
+// reconciliation: a dependency walk disables the target and its
+// dependents, and every chain member's tools must swap to
+// [DISABLED] stubs — refreshing only the called plugin left the
+// dependents advertising live tools that fail at dispatch.
+func TestColdStart_FailureStubsWholeDependencyChain(t *testing.T) {
+	manifests := map[string]string{
+		"chain-root": `name: chain-root
+version: "1.0.0"
+description: "Chain root"
+execution: oneshot
+handler: ./handler.sh
+credential_group: grp
+tools:
+  - name: root_tool
+    description: "a tool"
+`,
+		"chain-mid": `name: chain-mid
+version: "1.0.0"
+description: "Chain middle"
+execution: oneshot
+handler: ./handler.sh
+depends_on: [chain-root]
+credential_group: grp
+tools:
+  - name: mid_tool
+    description: "a tool"
+`,
+		"chain-top": `name: chain-top
+version: "1.0.0"
+description: "Chain top"
+execution: oneshot
+handler: ./handler.sh
+depends_on: [chain-mid]
+credential_group: grp
+tools:
+  - name: top_tool
+    description: "a tool"
+`,
+	}
+	rawErr := "env group grp: vault password command failed: exit status 1"
+	f := coldServerOpts(t, config.EnvLoadOptions{
+		VaultPassword: func(string) ([]byte, error) { return nil, errors.New(rawErr) },
+	}, manifests)
+
+	if _, isErr := f.call(context.Background(), t, &mockPlainSession{}, "top_tool"); !isErr {
+		t.Fatal("the chained cold start must fail")
+	}
+
+	tools := f.srv.ListTools()
+	for _, name := range []string{"root_tool", "mid_tool", "top_tool"} {
+		st, ok := tools[name]
+		if !ok {
+			t.Errorf("%s must stay registered as a stub", name)
+			continue
+		}
+		if !strings.Contains(st.Tool.Description, "[DISABLED]") {
+			t.Errorf("%s must carry the [DISABLED] stub after the chain failure, got: %s", name, st.Tool.Description)
+		}
+	}
+}
+
 func TestColdStart_RegistersResources(t *testing.T) {
 	dir := t.TempDir()
 	envDir := filepath.Join(dir, "env.d")
@@ -855,6 +931,59 @@ func TestPluginReload_NonVaultErrorSurfacesSanitized(t *testing.T) {
 // recovery half of the masked text: the keyring source re-probes on
 // its own after its five-minute window, so the text must not tell
 // the operator to restart the server.
+// TestVaultSourceFailure_ProducerPrefix pins the classifier against
+// payload text: operator-controlled key names and argv may contain
+// the keyring-entry marker, but only the keyring PRODUCER's
+// configuration form may be unmasked.
+func TestVaultSourceFailure_ProducerPrefix(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		want   bool
+	}{
+		{
+			name:   "command source is always masked",
+			reason: "env group grp: vault password command /usr/bin/broker: exit 1",
+			want:   true,
+		},
+		{
+			name:   "keyring runtime failure is masked",
+			reason: "env group grp: vault password keyring wtmcp.__vault__/k: read timed out after 60s",
+			want:   true,
+		},
+		{
+			name:   "keyring missing entry keeps actionable text",
+			reason: "vault password keyring entry wtmcp.__vault__/k not found",
+			want:   false,
+		},
+		{
+			name:   "keyring empty entry keeps actionable text",
+			reason: "vault password keyring entry wtmcp.__vault__/k is empty",
+			want:   false,
+		},
+		{
+			// Operator-controlled key name: the phrase appears in the
+			// payload position, after the keyring producer marker, but
+			// it is not the configuration form and must stay masked.
+			name:   "keyring key containing the entry marker stays masked",
+			reason: "vault password keyring wtmcp.__vault__/vault password keyring entry prod: backend unavailable",
+			want:   true,
+		},
+		{
+			name:   "command argv basename cannot flip the classification",
+			reason: "vault password command vault password keyring entry helper: exit status 1",
+			want:   true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := vaultSourceFailure(tc.reason); got != tc.want {
+				t.Errorf("vaultSourceFailure(%q) = %v, want %v", tc.reason, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestVaultFailureText_KeyringSourceGuidance(t *testing.T) {
 	text := vaultFailureText("cold-plugin", "env group grp: vault password keyring: read failed")
 	if !strings.Contains(text, "five minutes") {

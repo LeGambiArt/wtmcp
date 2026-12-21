@@ -274,6 +274,7 @@ func (m *Manager) StartCold(callerCtx context.Context, name string) error {
 			// flight's own cleanup (process, securefiles) finished,
 			// not that late-registered resources survive shutdown.
 			m.notifyPluginStarted(started)
+			m.notifyColdFlightDone()
 		}()
 	} else {
 		m.coldMu.Unlock()
@@ -441,6 +442,44 @@ func (m *Manager) startColdLocked(name string, started *[]string) error {
 // or unload paths would self-deadlock those paths.
 func (m *Manager) OnPluginStarted(fn func(name string, h *Handle)) {
 	m.onStarted = fn
+}
+
+// OnColdFlightDone sets a callback fired once after every cold-start
+// flight, including flights that started nothing and flights whose
+// caller abandoned them. It runs in the flight goroutine after the
+// per-plugin hook, so it observes the final state of the whole walk
+// — including plugins the walk disabled — and gives the server a
+// point to reconcile registrations the flight changed.
+func (m *Manager) OnColdFlightDone(fn func()) {
+	m.onFlightDone = fn
+}
+
+// notifyColdFlightDone fires the once-per-flight completion callback
+// with the same panic containment as the per-plugin hook: a
+// panicking callback must not strand the flight goroutine or the
+// server's dispatch path.
+func (m *Manager) notifyColdFlightDone() {
+	if m.onFlightDone == nil {
+		return
+	}
+	// Shutdown symmetry with notifyPluginStarted: a late flight's
+	// completion hook runs after the shutdown join's contract, so it
+	// must not reconcile registrations while the manager is going
+	// away (the transport drains before ShutdownAll in production,
+	// but log noise and post-shutdown reconcile attempts still leak
+	// through the tail).
+	m.handlesMu.RLock()
+	shuttingDown := m.shuttingDown
+	m.handlesMu.RUnlock()
+	if shuttingDown {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("cold-flight completion hook panicked: %v", r)
+		}
+	}()
+	m.onFlightDone()
 }
 
 // notifyPluginStarted fires the completion hook for each started

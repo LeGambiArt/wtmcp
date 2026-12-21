@@ -350,3 +350,28 @@ func TestToolIndexColdReadOnlyFiltering(t *testing.T) {
 		t.Error("write tool of a cold plugin must be excluded from a readOnly index")
 	}
 }
+
+func TestToolIndex_SkipsIneligibleColdTools(t *testing.T) {
+	// A cold manifest whose schema fails CompileParamsSchema is
+	// skipped by registerPluginTools; the index must apply the same
+	// eligibility or tool_search advertises a tool tools/call
+	// cannot serve.
+	mgr := testManager()
+	mgr.SetManifest("coldbad", &plugin.Manifest{
+		Name: "coldbad",
+		Tools: []plugin.ToolDef{{
+			Name:        "coldbad_tool",
+			Description: "a tool with a bad schema",
+			Params: map[string]plugin.ParamDef{
+				"x": {Type: "not-a-json-schema-type"},
+			},
+		}},
+	})
+	mgr.SetLazyStartForTest()
+
+	idx := NewToolIndex(mgr, false)
+	idx.Rebuild(mgr)
+	if _, ok := idx.Get("coldbad_tool"); ok {
+		t.Error("an ineligible cold tool must not be indexed")
+	}
+}
