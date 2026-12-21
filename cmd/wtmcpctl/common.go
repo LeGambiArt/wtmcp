@@ -7,6 +7,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/LeGambiArt/wtmcp/internal/config"
 	"github.com/LeGambiArt/wtmcp/internal/plugin"
 )
 
@@ -58,6 +59,11 @@ func updateConfigStringList(configPath, section, key string, values []string) er
 
 	var doc map[string]any
 	if len(data) > 0 {
+		// Refuse multi-document files: only the first document would be
+		// written back, deleting everything after the "---".
+		if err := config.CheckSingleDocument(data); err != nil {
+			return fmt.Errorf("parse config: %w", err)
+		}
 		if err := yaml.Unmarshal(data, &doc); err != nil {
 			return fmt.Errorf("parse config: %w", err)
 		}
@@ -102,6 +108,11 @@ func updateConfigStringList(configPath, section, key string, values []string) er
 // globalWorkdir is set by the --workdir flag and used for plugin discovery.
 var globalWorkdir string
 
+// globalConfigPath overrides {workdir}/config.yaml for discovery. Only
+// the profile commands expose it (--config), matching 'wtmcp serve
+// --config'; the config-rewriting commands always edit the workdir file.
+var globalConfigPath string
+
 // globalVerbose controls whether discovery/diagnostic log output is shown.
 var globalVerbose bool
 
@@ -120,6 +131,7 @@ func getDiscoveryResult() (*plugin.DiscoveryResult, error) {
 	}
 
 	result, err := plugin.Discover(plugin.DiscoveryOptions{
+		ConfigPath:      globalConfigPath,
 		WorkdirOverride: globalWorkdir,
 	})
 	if err != nil {
@@ -152,6 +164,11 @@ func updateConfigBool(configPath, section, key string, val *bool) error {
 
 	var doc map[string]any
 	if len(data) > 0 {
+		// Refuse multi-document files: only the first document would be
+		// written back, deleting everything after the "---".
+		if err := config.CheckSingleDocument(data); err != nil {
+			return fmt.Errorf("parse config: %w", err)
+		}
 		if err := yaml.Unmarshal(data, &doc); err != nil {
 			return fmt.Errorf("parse config: %w", err)
 		}

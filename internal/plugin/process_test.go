@@ -381,3 +381,106 @@ done
 		t.Errorf("state = %d, want Failed", proc.State())
 	}
 }
+
+// TestProcessStopAcknowledgedNonZeroExit pins the Stop contract: once
+// the handler has acknowledged shutdown, the process exit status is
+// informational — a non-zero exit must not be reported as a failure,
+// because the sandbox tears the process down after the ack and the
+// caller (Reload) would abort before loading the plugin again.
+func TestProcessStopAcknowledgedNonZeroExit(t *testing.T) {
+	dir := t.TempDir()
+
+	script := `#!/bin/bash
+while IFS= read -r line; do
+  type=$(echo "$line" | jq -r '.type')
+  id=$(echo "$line" | jq -r '.id')
+  case "$type" in
+    init)
+      echo "{\"id\":\"$id\",\"type\":\"init_ok\"}"
+      ;;
+    shutdown)
+      echo "{\"id\":\"$id\",\"type\":\"shutdown_ok\"}"
+      exit 3
+      ;;
+  esac
+done
+`
+	handlerPath := filepath.Join(dir, "handler.sh")
+	if err := os.WriteFile(handlerPath, []byte(script), 0o755); err != nil { //nolint:gosec // test needs executable
+		t.Fatal(err)
+	}
+
+	m := &Manifest{
+		Name:        "test-ack-nonzero",
+		Execution:   "persistent",
+		Handler:     "./handler.sh",
+		Concurrency: 1,
+		Dir:         dir,
+	}
+
+	proc := NewProcess(m, &mockServiceHandler{}, ProcessConfig{
+		InitTimeout:       5 * time.Second,
+		ShutdownTimeout:   5 * time.Second,
+		ShutdownKillAfter: 2 * time.Second,
+		MaxMessageSize:    1024 * 1024,
+	}, nil)
+
+	ctx := context.Background()
+	if err := proc.Start(ctx); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if err := proc.Stop(ctx); err != nil {
+		t.Fatalf("Stop must not fail after an acknowledged shutdown, got: %v", err)
+	}
+}
+
+// TestProcessForceStopReapedReturnsNil pins the force-stop contract: a
+// process that ignores shutdown and is then killed by SIGTERM is
+// reaped, and the resulting wait error ("signal: terminated") must not
+// abort the caller's reload.
+func TestProcessForceStopReapedReturnsNil(t *testing.T) {
+	dir := t.TempDir()
+
+	// Answers init, then ignores shutdown so the timeout path runs.
+	script := `#!/bin/bash
+while IFS= read -r line; do
+  type=$(echo "$line" | jq -r '.type')
+  id=$(echo "$line" | jq -r '.id')
+  case "$type" in
+    init)
+      echo "{\"id\":\"$id\",\"type\":\"init_ok\"}"
+      ;;
+    shutdown)
+      sleep 60
+      ;;
+  esac
+done
+`
+	handlerPath := filepath.Join(dir, "handler.sh")
+	if err := os.WriteFile(handlerPath, []byte(script), 0o755); err != nil { //nolint:gosec // test needs executable
+		t.Fatal(err)
+	}
+
+	m := &Manifest{
+		Name:        "test-force-stop",
+		Execution:   "persistent",
+		Handler:     "./handler.sh",
+		Concurrency: 1,
+		Dir:         dir,
+	}
+
+	proc := NewProcess(m, &mockServiceHandler{}, ProcessConfig{
+		InitTimeout:       5 * time.Second,
+		ShutdownTimeout:   300 * time.Millisecond,
+		ShutdownKillAfter: 2 * time.Second,
+		MaxMessageSize:    1024 * 1024,
+	}, nil)
+
+	ctx := context.Background()
+	if err := proc.Start(ctx); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if err := proc.Stop(ctx); err != nil {
+		t.Fatalf("Stop must succeed once the process is reaped, got: %v", err)
+	}
+}

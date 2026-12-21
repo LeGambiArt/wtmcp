@@ -80,6 +80,13 @@ func (idx *ToolIndex) Rebuild(mgr *plugin.Manager) {
 // filter. Query is capped at maxQueryLen characters and maxQueryTerms
 // terms. maxResults is clamped to [1, maxResultsCap].
 func (idx *ToolIndex) Search(query, pluginFilter string, limit int, excludeWrite bool) []ToolEntry {
+	return idx.SearchFunc(query, pluginFilter, limit, excludeWrite, nil)
+}
+
+// SearchFunc is Search with an extra keep predicate (nil keeps every
+// entry). keep runs before scoring and the limit clamp, so entries it
+// rejects never take a result slot from entries it accepts.
+func (idx *ToolIndex) SearchFunc(query, pluginFilter string, limit int, excludeWrite bool, keep func(ToolEntry) bool) []ToolEntry {
 	if len(query) > maxQueryLen {
 		query = truncateUTF8(query, maxQueryLen)
 	}
@@ -114,6 +121,9 @@ func (idx *ToolIndex) Search(query, pluginFilter string, limit int, excludeWrite
 			continue
 		}
 		if excludeWrite && entry.Access != "read" {
+			continue
+		}
+		if keep != nil && !keep(entry) {
 			continue
 		}
 
@@ -186,12 +196,22 @@ func (idx *ToolIndex) Get(name string) (ToolEntry, bool) {
 // CategorySummary returns a compact per-plugin summary string for
 // embedding in the tool_search description.
 func (idx *ToolIndex) CategorySummary() string {
+	return idx.CategorySummaryFunc(nil)
+}
+
+// CategorySummaryFunc is CategorySummary restricted to the entries keep
+// accepts (nil keeps every entry). A plugin with no accepted entry is
+// left out, so the summary reveals neither its name nor its tool count.
+func (idx *ToolIndex) CategorySummaryFunc(keep func(ToolEntry) bool) string {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
 	plugins := make(map[string][]string)
 	var pluginOrder []string
 	for _, entry := range idx.entries {
+		if keep != nil && !keep(entry) {
+			continue
+		}
 		if _, seen := plugins[entry.Plugin]; !seen {
 			pluginOrder = append(pluginOrder, entry.Plugin)
 		}
@@ -201,7 +221,7 @@ func (idx *ToolIndex) CategorySummary() string {
 	// Track which plugins are disabled (any disabled tool marks the plugin).
 	disabledPlugins := make(map[string]bool)
 	for _, entry := range idx.entries {
-		if entry.Disabled {
+		if entry.Disabled && (keep == nil || keep(entry)) {
 			disabledPlugins[entry.Plugin] = true
 		}
 	}
@@ -246,6 +266,13 @@ func buildEntries(mgr *plugin.Manager, readOnly bool) []ToolEntry {
 		}
 
 		for _, tool := range manifest.Tools {
+			// Reserved management names are never registered for a plugin
+			// (see registerPluginTools), so they must not be indexed either:
+			// profiles exempt these names, and tool_search would otherwise
+			// reveal the plugin's definition to every connection.
+			if excludedTools[tool.Name] {
+				continue
+			}
 			if readOnly && !tool.IsReadOnly() {
 				continue
 			}

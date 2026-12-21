@@ -1059,6 +1059,164 @@ func TestManagerDiscoverUserCanAddNew(t *testing.T) {
 	}
 }
 
+// TestReloadRecoversDisabledPlugin pins the reload fix: a plugin that
+// fails its first start must be recovered by Reload, and the disabled
+// record must be gone so tool registration uses the live tools instead
+// of the [DISABLED] stubs.
+func TestReloadRecoversDisabledPlugin(t *testing.T) {
+	dir := t.TempDir()
+
+	// Fails the first start, succeeds afterwards: the marker file is
+	// created in the plugin dir (the handler's working directory).
+	script := `#!/bin/bash
+if [ ! -f ./started ]; then
+  : > ./started
+  exit 1
+fi
+while IFS= read -r line; do
+  type=$(echo "$line" | jq -r '.type')
+  id=$(echo "$line" | jq -r '.id')
+  case "$type" in
+    init)
+      echo "{\"id\":\"$id\",\"type\":\"init_ok\"}"
+      ;;
+    shutdown)
+      echo "{\"id\":\"$id\",\"type\":\"shutdown_ok\"}"
+      exit 0
+      ;;
+  esac
+done
+`
+	createPluginWithManifest(t, dir, "flaky-plugin", `
+name: flaky-plugin
+version: "1.0.0"
+description: "Fails its first start"
+execution: persistent
+handler: ./handler.sh
+tools:
+  - name: flaky_tool
+    description: "a tool"
+`)
+	handlerPath := filepath.Join(dir, "flaky-plugin", "handler.sh")
+	if err := os.WriteFile(handlerPath, []byte(script), 0o755); err != nil { //nolint:gosec // test needs executable
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	authReg := auth.NewRegistry()
+	cacheStore := cache.NewMemoryStore()
+	p := proxy.New(nil, cfg.Plugins.MaxMessageSize, cfg.HTTP.Timeout)
+	m := NewManager(authReg, p, cacheStore, cfg, nil, nil, "", "", "", config.EnvLoadOptions{}, "")
+
+	if err := m.Discover([]string{dir}, ""); err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if err := m.LoadAll(context.Background()); err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	m.StartPending(context.Background())
+
+	if _, ok := m.DisabledPlugins()["flaky-plugin"]; !ok {
+		t.Fatal("plugin should be disabled after the failed first start")
+	}
+	if m.Handle("flaky-plugin") != nil {
+		t.Fatal("disabled plugin must not have a live handle")
+	}
+
+	// The handler now starts successfully; reload must recover it.
+	if err := m.Reload(context.Background(), "flaky-plugin"); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if dp, ok := m.DisabledPlugins()["flaky-plugin"]; ok {
+		t.Errorf("disabled record survived a successful reload: %q", dp.Reason)
+	}
+	if m.Handle("flaky-plugin") == nil {
+		t.Error("plugin should have a live handle after a successful reload")
+	}
+
+	if err := m.Unload(context.Background(), "flaky-plugin"); err != nil {
+		t.Errorf("Unload: %v", err)
+	}
+}
+
+// TestReloadUnknownPluginRejected verifies that reloading a name that
+// was never discovered fails before any lifecycle state is touched.
+// Without the guard the failed Load is recorded as disabled with a nil
+// manifest, and the next DisabledPlugins() call panics.
+func TestReloadUnknownPluginRejected(t *testing.T) {
+	cfg := config.DefaultConfig()
+	authReg := auth.NewRegistry()
+	cacheStore := cache.NewMemoryStore()
+	p := proxy.New(nil, cfg.Plugins.MaxMessageSize, cfg.HTTP.Timeout)
+	m := NewManager(authReg, p, cacheStore, cfg, nil, nil, "", "", "", config.EnvLoadOptions{}, "")
+
+	if err := m.Discover([]string{t.TempDir()}, ""); err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	m.StartPending(context.Background())
+
+	err := m.Reload(context.Background(), "jria")
+	if err == nil || !strings.Contains(err.Error(), "unknown plugin") {
+		t.Fatalf("Reload error = %v, want unknown plugin", err)
+	}
+	if _, ok := m.DisabledPlugins()["jria"]; ok {
+		t.Error("unknown plugin must not be recorded as disabled")
+	}
+	// Must not panic on the nil-manifest path.
+	_ = m.DisabledPlugins()
+}
+
+// TestReloadKeepsDisabledProviderDisabled verifies that reload re-runs
+// the operator's provider policy: the disabled record must survive, so
+// plugin_reload cannot revive a plugin whose auth provider is disabled.
+func TestReloadKeepsDisabledProviderDisabled(t *testing.T) {
+	dir := t.TempDir()
+	createPluginWithManifest(t, dir, "krb-plugin", `
+name: krb-plugin
+version: "1.0.0"
+description: "Kerberos plugin"
+execution: persistent
+handler: ./handler.sh
+services:
+  auth:
+    type: kerberos/spnego
+    spn: "HTTP@host"
+tools:
+  - name: krb_test
+    description: "test"
+`)
+
+	cfg := config.DefaultConfig()
+	cfg.Providers.Disabled = []string{"kerberos/spnego"}
+	authReg := auth.NewRegistry()
+	cacheStore := cache.NewMemoryStore()
+	p := proxy.New(nil, cfg.Plugins.MaxMessageSize, cfg.HTTP.Timeout)
+	m := NewManager(authReg, p, cacheStore, cfg, nil, nil, "", "", "", config.EnvLoadOptions{}, "")
+
+	if err := m.Discover([]string{dir}, ""); err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if err := m.LoadAll(context.Background()); err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	m.StartPending(context.Background())
+
+	if _, ok := m.DisabledPlugins()["krb-plugin"]; !ok {
+		t.Fatal("plugin should be disabled: its provider is disabled by the operator")
+	}
+
+	err := m.Reload(context.Background(), "krb-plugin")
+	if err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("Reload error = %v, want disabled-provider refusal", err)
+	}
+	if _, ok := m.DisabledPlugins()["krb-plugin"]; !ok {
+		t.Error("disabled record must survive a reload refused by the provider gate")
+	}
+	if m.Handle("krb-plugin") != nil {
+		t.Error("plugin must not be loaded while its provider is disabled")
+	}
+}
+
 // createPluginWithManifest creates a plugin with a custom manifest YAML.
 func createPluginWithManifest(t *testing.T, parentDir, name, manifestYAML string) {
 	t.Helper()

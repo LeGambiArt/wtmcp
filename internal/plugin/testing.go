@@ -36,3 +36,11 @@ func (m *Manager) SetDisabledPlugin(name, reason string) {
 		Manifest: m.manifests[name],
 	}
 }
+
+// SetManifestError records a manifest load error for testing.
+func (m *Manager) SetManifestError(name, reason string) {
+	if m.manifestErrors == nil {
+		m.manifestErrors = make(map[string]string)
+	}
+	m.manifestErrors[name] = reason
+}
