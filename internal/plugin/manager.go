@@ -168,7 +168,7 @@ func NewManager(authReg *auth.Registry, p *proxy.Proxy, c cache.Store, cfg *conf
 		envDir:         envDir,
 		envLoadOpts:    envLoadOpts,
 		vaultPassword:  envLoadOpts.VaultPassword,
-		vaultEnvFiles:  vaultPasswordEnvFiles(),
+		vaultEnvFiles:  vaultPasswordEnvFilesFrom(envLoadOpts),
 		secureTracker:  securefile.NewTracker(),
 		authReg:        authReg,
 		proxy:          p,
@@ -2553,6 +2553,17 @@ func vaultPasswordEnvFiles() []string {
 	var paths []string
 	if val := os.Getenv("WTMCP_VAULT_PASSWORD_FILE"); val != "" {
 		paths = append(paths, val)
+	}
+	return paths
+}
+
+// vaultPasswordEnvFilesFrom adds paths the resolver consumed before
+// this manager existed (non-lazy startup), so the reason sanitizer
+// can redact them.
+func vaultPasswordEnvFilesFrom(opts config.EnvLoadOptions) []string {
+	paths := vaultPasswordEnvFiles()
+	if opts.VaultPasswordEnvFiles != nil {
+		paths = append(paths, opts.VaultPasswordEnvFiles()...)
 	}
 	return paths
 }

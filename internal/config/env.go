@@ -58,6 +58,13 @@ type EnvLoadOptions struct {
 	// (same behavior as "no password configured").
 	VaultPassword func(vaultID string) ([]byte, error)
 
+	// VaultPasswordEnvFiles returns WTMCP_VAULT_PASSWORD_FILE values
+	// the resolver already consumed. The env var is unset on first
+	// read — which in non-lazy startup happens before the plugin
+	// manager exists — so the manager needs this to redact the path
+	// from LLM-visible disable reasons. Nil means none.
+	VaultPasswordEnvFiles func() []string
+
 	// Decryptor handles both $ANSIBLE_VAULT and $WTMCP_VAULT files.
 	// When set, it is preferred over VaultPassword for all encrypted
 	// files. When nil, falls back to VaultPassword (backward compat).

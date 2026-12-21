@@ -179,8 +179,13 @@ type vaultResolver struct {
 	// it from the environment afterwards because env sources unset
 	// their vars on first read.
 	source string
-	ctx    context.Context
-	cancel context.CancelFunc
+	// envFiles records WTMCP_VAULT_PASSWORD_FILE values consumed by
+	// this resolver. The env var is unset on first read — before the
+	// manager may exist — so the path is otherwise unavailable to
+	// the sanitizer that must keep it out of LLM-visible reasons.
+	envFiles []string
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 // VaultPasswordCloser cancels in-flight command execs and zeros
@@ -234,6 +239,21 @@ func (c *VaultPasswordCloser) ResetNegativeCache() {
 		}
 	}
 	c.r.transientStrikes = make(map[string]int)
+}
+
+// ConsumedEnvFiles returns the WTMCP_VAULT_PASSWORD_FILE values this
+// resolver consumed. The env var is unset on first read (which can
+// happen before the manager exists — non-lazy startup resolves
+// env.d before NewManager), so the path is otherwise lost to the
+// manager's reason sanitizer. Returns a copy; safe to call
+// concurrently with resolves.
+func (c *VaultPasswordCloser) ConsumedEnvFiles() []string {
+	if c == nil || c.r == nil {
+		return nil
+	}
+	c.r.mu.Lock()
+	defer c.r.mu.Unlock()
+	return append([]string(nil), c.r.envFiles...)
 }
 
 // Source returns a label for the first source that successfully
@@ -364,6 +384,7 @@ func (r *vaultResolver) resolve(vaultID string) ([]byte, error) {
 	}
 
 	if fileEnv := readEnvCached("WTMCP_VAULT_PASSWORD_FILE", r.envCache, r.consumed); fileEnv != nil {
+		r.envFiles = append(r.envFiles, string(fileEnv))
 		password, err := ReadPasswordFile(string(fileEnv))
 		if err == nil && r.source == "" {
 			r.source = "env var file"

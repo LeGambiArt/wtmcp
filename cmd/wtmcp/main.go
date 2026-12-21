@@ -222,8 +222,9 @@ func run(forceStdio bool) error {
 	}
 
 	envOpts := config.EnvLoadOptions{
-		VaultPassword: vaultResolver,
-		Decryptor:     decryptor,
+		VaultPassword:         vaultResolver,
+		VaultPasswordEnvFiles: vaultCloser.ConsumedEnvFiles,
+		Decryptor:             decryptor,
 	}
 
 	// Signal handling must exist before the first decrypt that can
@@ -370,6 +371,11 @@ func run(forceStdio bool) error {
 	}
 
 	mgr := plugin.NewManager(authReg, httpProxy, cacheStore, cfg, envGroups, envErrors, envDirError, wd, envDir, envOpts, sessionDir, mgrOpts)
+	// Non-lazy startup resolves env.d before the manager exists, and
+	// the resolver consumes WTMCP_VAULT_PASSWORD_FILE on first read.
+	// Hand the consumed path to the reason sanitizer — it must keep
+	// the path out of LLM-visible disable reasons, and the env var is
+	// gone by the time NewManager could snapshot it.
 	mgr.SetSandbox(sbMgr)
 
 	// Startup window: the cleanup goroutine below needs the watcher
