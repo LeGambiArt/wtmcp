@@ -300,7 +300,7 @@ func TestReloadPlugin_StillDisabledReRegistersStubs(t *testing.T) {
 		t.Fatal("broken should be in disabled map")
 	}
 	single := map[string]plugin.DisabledPlugin{"broken": dp}
-	registerDisabledPluginTools(srv, single, false, cfg.ReadOnly, nil, nil)
+	registerDisabledPluginTools(srv, mgr, single, false, cfg.ReadOnly, nil, nil)
 
 	// Verify stub is back.
 	tools = srv.ListTools()
@@ -405,7 +405,7 @@ func TestDisabledToolCollisionPreservesLoadedHandlerAndOwner(t *testing.T) {
 			Name: "beta", Tools: []plugin.ToolDef{{Name: "shared_tool", Description: "From beta", Access: "read"}},
 		}},
 	}
-	registerDisabledPluginTools(srv, disabled, false, false, nil, owners)
+	registerDisabledPluginTools(srv, mgr, disabled, false, false, nil, owners)
 	if got := owners.owner("shared_tool"); got != "alpha" {
 		t.Fatalf("owner after disabled collision = %q, want alpha", got)
 	}

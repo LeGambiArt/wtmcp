@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 
 	"github.com/LeGambiArt/wtmcp/internal/auth"
@@ -528,7 +529,7 @@ func TestColdStartFailureText_Classification(t *testing.T) {
 			if tc.disabledReason != "" {
 				mgr.SetDisabledPlugin("p", tc.disabledReason)
 			}
-			got := coldStartFailureText(nil, mgr, "p", tc.err)
+			got := coldStartFailureText(context.Background(), nil, nil, mgr, "p", tc.err)
 			if tc.wantInfix {
 				if !strings.HasPrefix(got, tc.want) {
 					t.Errorf("coldStartFailureText = %q, want prefix %q", got, tc.want)
@@ -985,7 +986,7 @@ func TestVaultSourceFailure_ProducerPrefix(t *testing.T) {
 }
 
 func TestVaultFailureText_KeyringSourceGuidance(t *testing.T) {
-	text := vaultFailureText("cold-plugin", "env group grp: vault password keyring: read failed")
+	text := vaultFailureText("cold-plugin", "env group grp: vault password keyring: read failed", nil)
 	if !strings.Contains(text, "five minutes") {
 		t.Errorf("keyring guidance must name the five-minute re-probe window, got: %s", text)
 	}
@@ -995,7 +996,7 @@ func TestVaultFailureText_KeyringSourceGuidance(t *testing.T) {
 	if !strings.Contains(text, `plugin_reload(name="cold-plugin")`) {
 		t.Errorf("keyring guidance must still point at plugin_reload, got: %s", text)
 	}
-	cmd := vaultFailureText("cold-plugin", "env group grp: vault password command failed: exit status 1")
+	cmd := vaultFailureText("cold-plugin", "env group grp: vault password command failed: exit status 1", nil)
 	if !strings.Contains(text, "five minutes") || strings.Contains(cmd, "five minutes") {
 		t.Errorf("command-source guidance must keep the one-minute window, got: %s", cmd)
 	}
@@ -1010,7 +1011,7 @@ func TestDisabledPluginText_DependencyChainNamesDependency(t *testing.T) {
 	reason := plugin.DisabledByDependencyPrefix + fmt.Sprintf("%q", "auth-plugin") +
 		plugin.DisabledByDependencyMiddle +
 		"env group grp: vault password command failed: exit status 1"
-	text := disabledPluginText("web-plugin", reason)
+	text := disabledPluginText("web-plugin", reason, nil)
 	if !strings.Contains(text, "requires plugin auth-plugin") {
 		t.Errorf("masked text must name the dependency, got: %s", text)
 	}
@@ -1075,7 +1076,7 @@ func TestDisabledToolStubVaultReasonMasked(t *testing.T) {
 	}
 
 	srv := mcpserver.NewMCPServer("test", "1.0")
-	registerDisabledPluginTools(srv, disabled, false, false, nil, nil)
+	registerDisabledPluginTools(srv, plugin.NewManagerForTest(), disabled, false, false, nil, nil)
 
 	tools := srv.ListTools()
 	tool, ok := tools["cold_tool"]
@@ -1112,6 +1113,73 @@ func callDisabledStub(t *testing.T, srv *mcpserver.MCPServer, name string) strin
 	t.Helper()
 	ctx := srv.WithContext(context.Background(), &mockPlainSession{})
 	text, _ := extractToolText(callTool(ctx, srv, name))
+	return text
+}
+
+// TestPluginList_DependencyNameHiddenFromRestrictedProfile pins
+// the profile visibility of dependency names in masked reasons: a
+// profile that may see the dependent but not its dependency must
+// not learn the dependency's name from the dependent's reason.
+func TestPluginList_DependencyNameHiddenFromRestrictedProfile(t *testing.T) {
+	mgr := plugin.NewManagerForTest()
+	mgr.SetManifest("alpha", &plugin.Manifest{
+		Name:  "alpha",
+		Tools: []plugin.ToolDef{{Name: "alpha_tool", Description: "alpha"}},
+	})
+	mgr.SetManifest("beta", &plugin.Manifest{
+		Name:      "beta",
+		DependsOn: []string{"alpha"},
+		Tools:     []plugin.ToolDef{{Name: "beta_tool", Description: "beta", Access: "read"}},
+	})
+	mgr.SetDisabledPlugin("alpha", "env group grp: vault password command failed: /home/op/broker: exit 1")
+	mgr.SetDisabledPlugin("beta", plugin.DisabledByDependencyPrefix+fmt.Sprintf("%q", "alpha")+
+		plugin.DisabledByDependencyMiddle+"env group grp: vault password command failed: /home/op/broker: exit 1")
+
+	cfg := config.DefaultConfig()
+	index := NewToolIndex(mgr, false)
+	srv, _ := New("test", mgr, cfg, index, nil, nil, nil, nil, true)
+
+	filter := buildFilter(t, config.ProfileDefinition{
+		Allow: map[string][]string{"beta": {".*"}},
+	})
+	ctx := profile.WithFilter(context.Background(), filter)
+
+	text, _ := extractToolText(callToolWithArgs(ctx, srv, "plugin_list", nil))
+	if !strings.Contains(text, "beta") {
+		t.Fatalf("the allowed dependent must be listed, got: %s", text)
+	}
+	if strings.Contains(text, "alpha") {
+		t.Errorf("a profile that may not see the dependency must not learn its name, got: %s", text)
+	}
+
+	// An unfiltered caller sees the recovery path naming the
+	// dependency — the operator context needs it.
+	plain, _ := extractToolText(callToolWithArgs(context.Background(), srv, "plugin_list", nil))
+	if !strings.Contains(plain, `plugin_reload(name=\"alpha\")`) {
+		t.Errorf("an unfiltered caller must still get the named recovery, got: %s", plain)
+	}
+
+	// The stub registration is global, so its description must never
+	// name the dependency; the per-call result names it only for
+	// callers that can see the dependency.
+	st := srv.ListTools()["beta_tool"]
+	if strings.Contains(st.Tool.Description, "alpha") {
+		t.Errorf("static stub description must not name a profile-hidden dependency, got: %s", st.Tool.Description)
+	}
+	restricted := callToolWithArgs(ctx, srv, "beta_tool", nil)
+	if strings.Contains(extractTextForTest(t, restricted), "alpha") {
+		t.Errorf("a restricted caller's stub result must not name the dependency, got: %s", extractTextForTest(t, restricted))
+	}
+	unrestricted := callToolWithArgs(context.Background(), srv, "beta_tool", nil)
+	if !strings.Contains(extractTextForTest(t, unrestricted), "alpha") {
+		t.Errorf("an unfiltered caller's stub result must name the dependency, got: %s", extractTextForTest(t, unrestricted))
+	}
+}
+
+// extractTextForTest returns the first text block of a tool result.
+func extractTextForTest(t *testing.T, resp mcp.JSONRPCMessage) string {
+	t.Helper()
+	text, _ := extractToolText(resp)
 	return text
 }
 

@@ -278,7 +278,7 @@ func New(version string, manager *plugin.Manager, cfg *config.Config, index *Too
 	}
 
 	// Register disabled plugin tools with [DISABLED] descriptions
-	registerDisabledPluginTools(srv, disabled, progressive, cfg.ReadOnly, auditor, toolOwners)
+	registerDisabledPluginTools(srv, manager, disabled, progressive, cfg.ReadOnly, auditor, toolOwners)
 
 	// Register context files as MCP resources
 	registerContextResources(srv, manager, collector)
@@ -404,10 +404,21 @@ func sendColdStartProgress(ctx context.Context, srv *mcpserver.MCPServer, req mc
 // model to run the broker itself. What the model needs is the
 // recovery path: the resolver owns the exec, and a plugin_reload
 // after the transient retry window retries the unlock.
-func vaultFailureText(plugName, reason string) string {
+func vaultFailureText(plugName, reason string, mayNameDependency func(string) bool) string {
+	dep, isDep := dependencyFromDisabledReason(reason)
+	if isDep && mayNameDependency != nil && !mayNameDependency(dep) {
+		// The dependency's name is not visible to this caller (a
+		// profile-filtered surface). Keep the recovery honest without
+		// naming the plugin: revealing it here would leak a plugin the
+		// profile deliberately hides.
+		return fmt.Sprintf("plugin %s is disabled: it requires a disabled dependency whose vault password source failed. "+
+			"Do not run the vault password broker or try to decrypt anything yourself — the full failure reason is in the server log. "+
+			"Once the dependency is enabled, call plugin_reload(name=%q) to enable %s.",
+			plugName, plugName, plugName)
+	}
 	target := plugName
 	lead := fmt.Sprintf("plugin %s is disabled: the vault password source failed", plugName)
-	if dep, ok := dependencyFromDisabledReason(reason); ok {
+	if isDep {
 		// A dependency chain: the dependent's own source did not
 		// fail, and reloading the dependent can never clear the
 		// dependency's failure — name the dependency and point the
@@ -430,7 +441,7 @@ func vaultFailureText(plugName, reason string) string {
 			"failing with the same error, the retry budget is exhausted and "+
 			"the server must be restarted after fixing the source.", target)
 	}
-	if dep, ok := dependencyFromDisabledReason(reason); ok {
+	if isDep {
 		// The return step: reloading the dependency revives IT, but
 		// the dependent stays disabled with this stale reason and no
 		// surface prescribes the action that revives IT — name it or
@@ -501,9 +512,9 @@ func vaultSourceFailure(reason string) bool {
 // Vault password source failures are masked entirely (see
 // vaultFailureText); every other reason is already sanitized by
 // disablePlugin.
-func disabledPluginText(plugName, reason string) string {
+func disabledPluginText(plugName, reason string, mayNameDependency func(string) bool) string {
 	if vaultSourceFailure(reason) {
-		return vaultFailureText(plugName, reason)
+		return vaultFailureText(plugName, reason, mayNameDependency)
 	}
 	return fmt.Sprintf("plugin %s is disabled: %s", plugName, reason)
 }
@@ -514,19 +525,20 @@ func disabledPluginText(plugName, reason string) string {
 // failure surfaces the identical sanitized reason as every other
 // path, and abandonment or shutdown mean the start is still in
 // flight or the server is going away — neither is a plugin defect.
-func coldStartFailureText(auditor *audit.Logger, mgr *plugin.Manager, plugName string, err error) string {
+func coldStartFailureText(ctx context.Context, srv *mcpserver.MCPServer, auditor *audit.Logger, mgr *plugin.Manager, plugName string, err error) string {
+	mayName := func(dep string) bool { return profileSeesPlugin(ctx, srv, mgr, dep) }
 	if errors.Is(err, plugin.ErrColdStartAbandoned) || errors.Is(err, plugin.ErrShuttingDown) {
 		return fmt.Sprintf("plugin %s is still starting, try again shortly", plugName)
 	}
 	if dp, ok := disabledPlugin(mgr, plugName); ok {
-		return disabledPluginText(plugName, auditor.ScrubErrorText(dp.Reason))
+		return disabledPluginText(plugName, auditor.ScrubErrorText(dp.Reason), mayName)
 	}
 	// Failures that did not disable this plugin (e.g. a dependency
 	// chain): sanitize the chain the same way disable reasons are
 	// sanitized, and mask vault password failures the same way.
 	msg := mgr.SanitizeError(err.Error())
 	if vaultSourceFailure(msg) {
-		return vaultFailureText(plugName, msg)
+		return vaultFailureText(plugName, msg, mayName)
 	}
 	return fmt.Sprintf("plugin %s failed to start: %s", plugName, msg)
 }
@@ -672,7 +684,8 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 				// A disabled plugin surfaces its reason — including
 				// mid-session disables — and is never cold-retried.
 				if dp, ok := disabledPlugin(mgr, plugName); ok {
-					outputText = disabledPluginText(plugName, auditor.ScrubErrorText(dp.Reason))
+					outputText = disabledPluginText(plugName, auditor.ScrubErrorText(dp.Reason),
+						func(dep string) bool { return profileSeesPlugin(ctx, srv, mgr, dep) })
 					isErr = true
 					errMsg = outputText
 					return frameErrorResult(outputText), nil
@@ -718,7 +731,7 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 						refreshPluginRegistration(deps)
 						// Never the raw error chain — it can carry broker
 						// argv, stderr, and host paths.
-						outputText = coldStartFailureText(auditor, mgr, plugName, err)
+						outputText = coldStartFailureText(ctx, srv, auditor, mgr, plugName, err)
 						isErr = true
 						errMsg = outputText
 						return frameErrorResult(outputText), nil
@@ -728,7 +741,8 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 					// A concurrent start may have disabled the plugin
 					// between the pre-check and the re-dispatch.
 					if dp, ok := disabledPlugin(mgr, plugName); ok {
-						outputText = disabledPluginText(plugName, auditor.ScrubErrorText(dp.Reason))
+						outputText = disabledPluginText(plugName, auditor.ScrubErrorText(dp.Reason),
+							func(dep string) bool { return profileSeesPlugin(ctx, srv, mgr, dep) })
 						isErr = true
 						errMsg = outputText
 						return frameErrorResult(outputText), nil
@@ -876,7 +890,25 @@ func buildMCPTool(def plugin.ToolDef, progressive bool) (mcp.Tool, []byte, error
 	return tool, schemaJSON, nil
 }
 
-func registerDisabledPluginTools(srv *mcpserver.MCPServer, disabled map[string]plugin.DisabledPlugin, progressive bool, readOnly bool, auditor *audit.Logger, toolOwners *ToolOwnerMap) {
+// profileSeesPlugin reports whether the caller's profile may see the
+// plugin at all — any allowed tool, or a registered resource. A nil
+// profile (stdio without profiles) sees everything.
+func profileSeesPlugin(ctx context.Context, srv *mcpserver.MCPServer, mgr *plugin.Manager, name string) bool {
+	filter := profile.FilterFromContext(ctx)
+	if filter == nil {
+		return true
+	}
+	manifest, ok := mgr.Manifests()[name]
+	if !ok {
+		return false
+	}
+	if profileAllowsPluginTool(filter, manifest) {
+		return true
+	}
+	return pluginHasRegisteredResource(manifest, mgr, srv.ListResources())
+}
+
+func registerDisabledPluginTools(srv *mcpserver.MCPServer, mgr *plugin.Manager, disabled map[string]plugin.DisabledPlugin, progressive bool, readOnly bool, auditor *audit.Logger, toolOwners *ToolOwnerMap) {
 	for _, dp := range disabled {
 		pluginName := dp.Name
 		for _, toolDef := range dp.Manifest.Tools {
@@ -906,11 +938,16 @@ func registerDisabledPluginTools(srv *mcpserver.MCPServer, disabled map[string]p
 			// result.
 			reason := auditor.ScrubErrorText(dp.Reason)
 			vaultFailure := vaultSourceFailure(dp.Reason)
+			// Static registration cannot know the caller's profile:
+			// keep the dependency nameless in the description (a
+			// profile that cannot see it must not learn its name).
+			// The call result re-renders per caller below.
 			if vaultFailure {
 				// Vault failures carry their own reload guidance (see
 				// vaultFailureText); the generic suffix would duplicate
 				// it.
-				reason = strings.TrimPrefix(vaultFailureText(pluginName, dp.Reason),
+				reason = strings.TrimPrefix(
+					vaultFailureText(pluginName, dp.Reason, func(string) bool { return false }),
 					fmt.Sprintf("plugin %s is disabled: ", pluginName))
 				tool.Description = fmt.Sprintf(
 					"%s %s\n\n---\n\n%s",
@@ -939,6 +976,16 @@ func registerDisabledPluginTools(srv *mcpserver.MCPServer, disabled map[string]p
 				// budget-exhausted state, where the embedded text
 				// says restart and the suffix would say reload.
 				if vaultFailure {
+					// Per-caller rendering: name the dependency only
+					// when this profile can see it.
+					if dep, ok := dependencyFromDisabledReason(dp.Reason); ok {
+						if !profileSeesPlugin(ctx, srv, mgr, dep) {
+							return frameErrorResult("[DISABLED] " + reason), nil
+						}
+						return frameErrorResult("[DISABLED] " + strings.TrimPrefix(
+							vaultFailureText(pluginName, dp.Reason, func(string) bool { return true }),
+							fmt.Sprintf("plugin %s is disabled: ", pluginName))), nil
+					}
 					return frameErrorResult("[DISABLED] " + reason), nil
 				}
 				return frameErrorResult(fmt.Sprintf(
@@ -1003,9 +1050,19 @@ func registerManagementTools(deps *serverDeps) {
 
 				if dp, ok := disabled[name]; ok {
 					plugins = append(plugins, map[string]any{
-						"name":             name,
-						"status":           "disabled",
-						"reason":           disabledPluginText(name, auditor.ScrubErrorText(dp.Reason)),
+						"name":   name,
+						"status": "disabled",
+						"reason": disabledPluginText(name, auditor.ScrubErrorText(dp.Reason), func(dep string) bool {
+							if filter == nil {
+								return true
+							}
+							depManifest, ok := mgr.Manifests()[dep]
+							if !ok {
+								return false
+							}
+							return profileAllowsPluginTool(filter, depManifest) ||
+								pluginHasRegisteredResource(depManifest, mgr, registeredResources)
+						}),
 						"credential_group": manifest.CredentialGroup,
 						"tools":            total,
 					})
@@ -1095,7 +1152,8 @@ func registerManagementTools(deps *serverDeps) {
 					// vault failures the same way the dispatch path does.
 					msg := mgr.SanitizeError(err.Error())
 					if vaultSourceFailure(msg) {
-						return frameErrorResult(vaultFailureText(name, msg)), nil
+						return frameErrorResult(vaultFailureText(name, msg,
+							func(dep string) bool { return profileSeesPlugin(ctx, srv, mgr, dep) })), nil
 					}
 					return frameErrorResult(auditor.ScrubErrorText(msg)), nil
 				}
@@ -1326,7 +1384,7 @@ func ReloadPlugin(ctx context.Context, srv *mcpserver.MCPServer, mgr *plugin.Man
 	// so checking manifests first would skip the disabled branch.
 	if dp, ok := mgr.DisabledPlugins()[name]; ok {
 		single := map[string]plugin.DisabledPlugin{name: dp}
-		registerDisabledPluginTools(srv, single, progressive, cfg.ReadOnly, auditor, toolOwners)
+		registerDisabledPluginTools(srv, mgr, single, progressive, cfg.ReadOnly, auditor, toolOwners)
 	} else if manifest, ok := mgr.Manifests()[name]; ok {
 		registerPluginTools(deps, manifest)
 		registerPluginContextResources(srv, manifest, collector)
@@ -1414,7 +1472,7 @@ func stubStaleDisabledTools(srv *mcpserver.MCPServer, mgr *plugin.Manager, cfg *
 		}
 	}
 	if len(stale) > 0 {
-		registerDisabledPluginTools(srv, stale, progressive, cfg.ReadOnly, auditor, toolOwners)
+		registerDisabledPluginTools(srv, mgr, stale, progressive, cfg.ReadOnly, auditor, toolOwners)
 		for name := range stale {
 			log.Printf("swapped tools for failed plugin %s to [DISABLED] stubs", name)
 		}

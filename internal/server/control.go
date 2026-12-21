@@ -224,7 +224,7 @@ func (w *ControlWatcher) processCommand(filename string) {
 					// verbatim reason — it IS the server log.
 					msg := w.mgr.SanitizeError(err.Error())
 					if vaultSourceFailure(msg) {
-						msg = vaultFailureText(name, msg)
+						msg = vaultFailureText(name, msg, nil)
 					} else {
 						msg = w.auditor.ScrubErrorText(msg)
 					}
@@ -294,7 +294,7 @@ func (w *ControlWatcher) processCommand(filename string) {
 				// file never carries the raw vault failure chain.
 				msg := w.mgr.SanitizeError(err.Error())
 				if vaultSourceFailure(msg) {
-					msg = vaultFailureText(pluginName, msg)
+					msg = vaultFailureText(pluginName, msg, nil)
 				} else {
 					msg = w.auditor.ScrubErrorText(msg)
 				}
