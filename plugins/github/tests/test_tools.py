@@ -3,7 +3,6 @@
 import ast
 import base64
 import inspect
-import json
 import os
 from unittest.mock import patch
 
@@ -380,7 +379,6 @@ class TestGetPrReviewComments:
             assert first["path"] == "src/app.py"
             assert first["line"] == 10
             assert first["side"] == "RIGHT"
-            assert first["diff_hunk"].startswith("@@")
             assert first["body"] == "Newest comment"
             assert first["created_at"] == "2026-03-26T10:00:00Z"
 
@@ -406,6 +404,50 @@ class TestGetPrReviewComments:
         with _mock_http(404, {"message": "Not Found"}):
             result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
             assert "error" in result
+
+    def test_diff_hunk_omitted_by_default(self):
+        with _mock_http(200, REVIEW_COMMENTS):
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            assert all("diff_hunk" not in c for c in result["comments"])
+
+    def test_include_hunks_opt_in(self):
+        with _mock_http(200, REVIEW_COMMENTS):
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42, "include_hunks": True})
+            assert all(c["diff_hunk"].startswith("@@") for c in result["comments"])
+
+    def test_long_hunks_clipped_by_bytes(self):
+        # The server's output guard truncates oversized output
+        # silently, dropping the tail. Hunks on the opt-in path are
+        # clipped in the unit the guard measures (UTF-8 bytes).
+        huge = "@" * 4096
+        comments = [
+            {
+                "id": i,
+                "user": {"login": "alice"},
+                "path": "src/app.py",
+                "line": 1,
+                "side": "RIGHT",
+                "diff_hunk": huge,
+                "body": "b",
+                "created_at": "2026-03-25T10:00:00Z",
+                "in_reply_to_id": None,
+            }
+            for i in range(3)
+        ]
+        with _mock_http(200, comments):
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42, "include_hunks": True})
+            hunk = result["comments"][0]["diff_hunk"]
+            assert len(hunk.encode("utf-8")) <= tools._MAX_DIFF_HUNK_BYTES + 40
+            assert hunk.endswith(" [... 4096 bytes total, clipped]")
+            # The structured flag is the unforgeable clip signal: the
+            # inline marker is plain text inside an untrusted field.
+            assert all(c["diff_hunk_clipped"] is True for c in result["comments"])
+        # under-limit hunks pass through untouched:
+        comment = dict(comments[0], diff_hunk="@@ -1,2 +1,3 @@\nctx")
+        with _mock_http(200, [comment]):
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42, "include_hunks": True})
+            assert result["comments"][0]["diff_hunk"] == "@@ -1,2 +1,3 @@\nctx"
+            assert "diff_hunk_clipped" not in result["comments"][0]
 
 
 # --- github_get_comments ---

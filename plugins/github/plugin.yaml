@@ -193,9 +193,10 @@ tools:
     access: read
     description: >
       List inline code review comments on a pull request, newest
-      first. Shows the diff hunk, file path, line number, commenter,
-      and body. These are comments attached to specific lines of
-      code, not general conversation comments.
+      first. Shows the file path, line number, commenter, and body.
+      Diff hunk context is included only when include_hunks is set,
+      which may produce large output. These are comments attached to
+      specific lines of code, not general conversation comments.
     params:
       repo:
         type: string
@@ -208,6 +209,10 @@ tools:
         type: integer
         default: 50
         description: "Number of most recent comments to return (max 100)"
+      include_hunks:
+        type: boolean
+        default: false
+        description: "Include the diff hunk context for each comment (hunks longer than 1KB are clipped, marked inline)"
 
   - name: github_get_comments
     access: read

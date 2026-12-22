@@ -13,6 +13,29 @@ _VALID_PR_STATE = {"open", "closed", "all"}
 _RATE_LIMIT_WARN = 100
 _MAX_CONTENT_BYTES = 50000
 _MAX_DIR_ENTRIES = 200
+_MAX_DIFF_HUNK_BYTES = 1024
+
+
+def _clip_text(text, limit):
+    """Clip text to limit UTF-8 bytes with an inline byte marker.
+
+    The server's output guard measures SERIALIZED bytes, so the clip
+    bounds the encoded form, not the char count: ASCII keeps `limit`
+    chars, 3-byte CJK keeps limit/3. The guard truncates the tail of
+    oversized output silently, so anything returned must be bounded
+    in the unit the guard measures.
+
+    Returns (text, clipped). clipped is False for input under the
+    limit, so callers can set a structured per-record flag: the
+    inline marker is plain text inside an untrusted field and a
+    comment author can forge it; the flag cannot be forged.
+    """
+    text = text or ""
+    total = len(text.encode("utf-8"))
+    if total <= limit:
+        return text, False
+    clipped = text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+    return clipped + f" [... {total} bytes total, clipped]", True
 
 
 def _http_error(status, body):
@@ -436,6 +459,7 @@ def get_pr_review_comments(params):
     repo = params["repo"]
     pr_number = int(params["pr_number"])
     max_results = min(int(params.get("max_results", 50)), 100)
+    include_hunks = bool(params.get("include_hunks", False))
     _validate_repo(repo)
     owner, name = _split_repo(repo)
 
@@ -451,20 +475,23 @@ def get_pr_review_comments(params):
     if status < 200 or status >= 300 or not isinstance(body, list):
         return _http_error(status, body)
 
-    comments = [
-        {
+    comments = []
+    for c in body[:max_results]:
+        record = {
             "id": c.get("id"),
             "user": (c.get("user") or {}).get("login", ""),
             "path": c.get("path"),
             "line": c.get("line"),
             "side": c.get("side"),
-            "diff_hunk": c.get("diff_hunk", ""),
-            "body": c.get("body", ""),
-            "created_at": c.get("created_at"),
-            "in_reply_to_id": c.get("in_reply_to_id"),
         }
-        for c in body[:max_results]
-    ]
+        if include_hunks:
+            record["diff_hunk"], hunk_clipped = _clip_text(c.get("diff_hunk", ""), _MAX_DIFF_HUNK_BYTES)
+            if hunk_clipped:
+                record["diff_hunk_clipped"] = True
+        record["body"] = c.get("body", "")
+        record["created_at"] = c.get("created_at")
+        record["in_reply_to_id"] = c.get("in_reply_to_id")
+        comments.append(record)
 
     result = {"count": len(comments), "comments": comments}
     _check_rate_limit(headers, result)
