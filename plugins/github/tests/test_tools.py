@@ -340,6 +340,214 @@ class TestGetPrReviews:
             result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
             assert result["count"] == 1
             assert result["reviews"][0]["state"] == "APPROVED"
+            assert "truncated" not in result
+
+    def test_newest_first_across_pages(self):
+        # Two chronological pages; the endpoint walks, reverses, and
+        # keeps the newest slice. Single-page fixtures cannot show
+        # the reversal.
+        page1 = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        page2 = [
+            {
+                "id": 100 + i,
+                "user": {"login": "alice"},
+                "state": "APPROVED",
+                "body": "",
+                "submitted_at": "2026-03-26T10:00:00Z",
+            }
+            for i in range(75)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page1, {}), (200, page2, {})],
+        ) as mock_http:
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            assert mock_http.call_count == 2
+            assert result["count"] == 50
+            assert result["reviews"][0]["id"] == 174  # newest first
+            assert result["reviews"][-1]["id"] == 125
+            # Complete walk, more records than the window: the
+            # overflow is marked (no cause -- everything was seen).
+            assert result["truncated"] is True
+            assert "truncated_cause" not in result
+
+    def test_max_results_caps_the_count(self):
+        page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(120)
+        ]
+        with patch.object(handler, "http", side_effect=[(200, page, {}), (200, [], {})]) as mock_http:
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42, "max_results": 10})
+            assert mock_http.call_count == 2
+            assert result["count"] == 10
+            assert result["reviews"][0]["id"] == 119
+
+    def test_page_cap_marks_truncated(self):
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        pages = [(200, full_page, {})] * (tools._MAX_PAGES + 1)
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            # Only the oldest records were scanned: the output is the
+            # newest of what was walked, and says so.
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "page_cap"
+            assert result["scanned_count"] == 100 * (tools._MAX_PAGES + 1)
+
+    def test_page_cap_probe_finds_true_end(self):
+        # Exactly cap-sized thread: the probe returns an empty page,
+        # so the walk completed -- no page_cap marker, only overflow.
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        pages = [(200, full_page, {})] * tools._MAX_PAGES + [(200, [], {})]
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            assert "truncated_cause" not in result
+            assert result["truncated"] is True  # 1000 > window of 50
+            assert result["count"] == 50
+
+    def test_max_results_clamped_at_bottom(self):
+        # 0 or negative must not produce an empty window or an
+        # end-slice that drops the newest records.
+        # The endpoint serves newest-first pages (sort=created,
+        # direction=desc), so the fixture is newest-first too.
+        page = [_rc(i, f"2026-03-26T10:{i:02d}:00Z") for i in reversed(range(60))]
+        for bad in (0, -5):
+            with patch.object(
+                handler,
+                "http",
+                side_effect=[(200, page, {}), (200, [], {})],
+            ):
+                result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42, "max_results": bad})
+                assert result["count"] == 1, bad
+                assert result["comments"][0]["id"] == 59  # the newest record
+
+    def test_mid_loop_failure_fails_whole_call(self):
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[
+                (200, full_page, {}),
+                (429, {"message": "rate limited"}, {}),
+            ],
+        ):
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            assert result == {"error": "HTTP 429: rate limited"}
+
+    def test_error_status(self):
+        with _mock_http(404, {"message": "Not Found"}):
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            assert "error" in result
+
+    def test_max_results_clamped_to_100(self):
+        # A caller asking for 250 must not get 250: the advertised
+        # cap is 100, and the walk pages at per_page=100 regardless.
+        page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page, {}), (200, page[:50], {})],
+        ) as mock_http:
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42, "max_results": 250})
+            assert result["count"] == 100
+            for call in mock_http.call_args_list:
+                query = call[1].get("query") or call[0][2]
+                assert query["per_page"] == "100"
+
+    def test_review_bodies_clip_with_flag(self):
+        # A review body past the clip limit must come back clipped
+        # and flagged -- unclipped, a 65K bot body blows the output
+        # guard on exactly this listing.
+        reviews = [
+            {
+                "id": 1,
+                "user": {"login": "bot"},
+                "state": "COMMENTED",
+                "body": "x" * (tools._MAX_COMMENT_BODY_BYTES + 100),
+                "submitted_at": "2026-03-26T10:00:00Z",
+            }
+        ]
+        with _mock_http(200, reviews):
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            body = result["reviews"][0]["body"]
+            assert body.startswith("x" * tools._MAX_COMMENT_BODY_BYTES)
+            assert body.endswith("clipped]")
+            assert result["reviews"][0]["body_clipped"] is True
+
+    def test_rate_limit_warning_propagates(self):
+        # Low remaining-quota header on the LAST page (the freshest
+        # measurement the walk saw) surfaces in the result.
+        page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page, {}), (200, page[:42], {"x-ratelimit-remaining": "42"})],
+        ):
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            assert result["count"] == 50
+            assert result["_rate_limit_remaining"] == 42
 
 
 # --- github_get_pr_review_comments ---
@@ -726,6 +934,26 @@ class TestGetPrReviewCommentsSince:
             )
             assert result["_rate_limit_remaining"] == 42
 
+    def test_max_results_clamped_at_bottom(self):
+        # 0 must not walk 11 requests to return nothing, and a
+        # negative must not slice from the end and return MORE than
+        # requested (reviews[:-5] keeps all but the newest 5).
+        page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        for bad in (0, -5):
+            with patch.object(handler, "http", side_effect=[(200, page, {}), (200, [], {})]):
+                result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42, "max_results": bad})
+                assert result["count"] == 1, bad
+                assert result["reviews"][0]["id"] == 99  # the newest record
+
     def test_mid_loop_failure_fails_whole_call(self):
         page_ok = [_rc(i, "2026-03-26T10:00:00Z") for i in range(100)]
         with patch.object(
@@ -890,6 +1118,48 @@ class TestGetComments:
             assert result["count"] == 1
             assert result["comments"][0]["user"] == "alice"
 
+    def test_max_results_clamped_at_bottom(self):
+        # 0 must not return an empty window after a full walk, and a
+        # negative must not slice from the end and drop the NEWEST
+        # records -- the ones the tool exists to surface.
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "alice"},
+                "body": "x",
+                "created_at": f"2026-03-26T10:{i:02d}:00Z",
+                "updated_at": "2026-03-26T10:00:00Z",
+                "author_association": "MEMBER",
+            }
+            for i in range(100)
+        ]
+        for bad in (0, -5):
+            with patch.object(handler, "http", side_effect=[(200, full_page, {}), (200, [], {})]):
+                result = tools.get_comments({"repo": "org/repo", "issue_number": 10, "max_results": bad})
+                assert result["count"] == 1, bad
+                assert result["comments"][0]["id"] == 99  # the newest record
+
+    def test_issue_comment_bodies_clip_with_flag(self):
+        # Same oracle as the reviews tool: the clip call in the
+        # issue-comment records has no other test that would catch
+        # its removal.
+        comments = [
+            {
+                "id": 1,
+                "user": {"login": "bot"},
+                "body": "y" * (tools._MAX_COMMENT_BODY_BYTES + 100),
+                "created_at": "2026-03-26T10:00:00Z",
+                "updated_at": "2026-03-26T10:00:00Z",
+                "author_association": "NONE",
+            }
+        ]
+        with _mock_http(200, comments):
+            result = tools.get_comments({"repo": "org/repo", "issue_number": 10})
+            body = result["comments"][0]["body"]
+            assert body.startswith("y" * tools._MAX_COMMENT_BODY_BYTES)
+            assert body.endswith("clipped]")
+            assert result["comments"][0]["body_clipped"] is True
+
     def test_since_forwarded_as_utc(self):
         with _mock_http(200, []) as mock_http:
             result = tools.get_comments({"repo": "org/repo", "issue_number": 10, "since": "2026-03-26T10:00:00Z"})
@@ -924,6 +1194,110 @@ class TestGetComments:
         result = tools.get_comments({"repo": "org/repo", "issue_number": 10, "since": "yesterday"})
         assert "error" in result
         assert "ISO-8601" in result["error"]
+
+    def test_newest_first_across_pages(self):
+        page1 = [
+            {
+                "id": i,
+                "user": {"login": "alice"},
+                "body": "old",
+                "created_at": "2026-03-25T10:00:00Z",
+                "updated_at": "2026-03-25T10:00:00Z",
+                "author_association": "MEMBER",
+            }
+            for i in range(100)
+        ]
+        page2 = [
+            {
+                "id": 100 + i,
+                "user": {"login": "alice"},
+                "body": "new",
+                "created_at": "2026-03-26T10:00:00Z",
+                "updated_at": "2026-03-26T10:00:00Z",
+                "author_association": "MEMBER",
+            }
+            for i in range(60)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page1, {}), (200, page2, {})],
+        ) as mock_http:
+            result = tools.get_comments({"repo": "org/repo", "issue_number": 10})
+            assert mock_http.call_count == 2
+            assert result["count"] == 50
+            assert result["comments"][0]["id"] == 159  # newest first
+            assert result["comments"][-1]["id"] == 110
+            # Complete walk, more records than the window (H2): the
+            # same overflow marker the review-comments tool carries.
+            assert result["truncated"] is True
+            assert "truncated_cause" not in result
+
+    def test_page_cap_marks_truncated(self):
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "alice"},
+                "body": "x",
+                "created_at": "2026-03-25T10:00:00Z",
+                "updated_at": "2026-03-25T10:00:00Z",
+                "author_association": "MEMBER",
+            }
+            for i in range(100)
+        ]
+        pages = [(200, full_page, {})] * (tools._MAX_PAGES + 1)
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_comments({"repo": "org/repo", "issue_number": 10})
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "page_cap"
+            assert result["scanned_count"] == 100 * (tools._MAX_PAGES + 1)
+
+    def test_page_cap_probe_finds_true_end(self):
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "alice"},
+                "body": "x",
+                "created_at": "2026-03-25T10:00:00Z",
+                "updated_at": "2026-03-25T10:00:00Z",
+                "author_association": "MEMBER",
+            }
+            for i in range(100)
+        ]
+        pages = [(200, full_page, {})] * tools._MAX_PAGES + [(200, [], {})]
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_comments({"repo": "org/repo", "issue_number": 10})
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            assert "truncated_cause" not in result
+            assert result["truncated"] is True
+            assert result["count"] == 50
+
+    def test_mid_loop_failure_fails_whole_call(self):
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "alice"},
+                "body": "x",
+                "created_at": "2026-03-25T10:00:00Z",
+                "updated_at": "2026-03-25T10:00:00Z",
+                "author_association": "MEMBER",
+            }
+            for i in range(100)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[
+                (200, full_page, {}),
+                (0, {"error": {"code": "transport_error", "message": "request failed"}}, {}),
+            ],
+        ):
+            result = tools.get_comments({"repo": "org/repo", "issue_number": 10})
+            # Fail-whole: shape asserts only -- the exact error text
+            # depends on the pre-existing proxy error envelope.
+            assert "error" in result
+            assert "comments" not in result
 
 
 # --- github_get_pr_commits ---

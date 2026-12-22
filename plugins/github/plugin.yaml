@@ -177,9 +177,18 @@ tools:
   - name: github_get_pr_reviews
     access: read
     description: >
-      List all reviews on a pull request. Shows reviewer, state
-      (APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED), body,
-      and submission date.
+      List the most recent reviews on a pull request, newest first.
+      Shows reviewer, state (APPROVED, CHANGES_REQUESTED, COMMENTED,
+      DISMISSED), body, and submission date. Reviews older than the
+      newest max_results records are not returned. When the walk
+      reaches its 1000-record cap it probes one page past it:
+      truncated with truncated_cause "page_cap" (and scanned_count,
+      records seen) means records exist past the cap -- only the
+      OLDEST 1000 records were scanned and the thread's NEWEST
+      reviews are NOT included; a thread ending exactly at the cap
+      completed, and carries truncated with no cause. Without a
+      cause, truncated only means more reviews exist than the
+      window.
     params:
       repo:
         type: string
@@ -188,6 +197,10 @@ tools:
       pr_number:
         type: integer
         required: true
+      max_results:
+        type: integer
+        default: 50
+        description: "Number of most recent reviews to return (max 100)"
 
   - name: github_get_pr_review_comments
     access: read
@@ -227,8 +240,17 @@ tools:
   - name: github_get_comments
     access: read
     description: >
-      List conversation comments on an issue or pull request (not
-      inline review comments). Shows commenter, body, and date.
+      List the most recent conversation comments on an issue or pull
+      request (not inline review comments), newest first. Shows
+      commenter, body, and date. Comments older than the newest
+      max_results records are not returned. With a since filter or
+      on very long threads, truncated (no cause) means more comments
+      matched the request than the window; truncated with cause
+      "page_cap" means records exist past the walk's 1000-record cap
+      -- only the OLDEST 1000 records were scanned and the thread's
+      NEWEST comments are NOT included (a thread ending exactly at
+      the cap completed and carries no cause); narrow long
+      threads with the since filter.
     params:
       repo:
         type: string
