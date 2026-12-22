@@ -1116,9 +1116,96 @@ class TestGetPrReviewCommentsSince:
         with _mock_http(200, REVIEW_COMMENTS) as mock_http:
             result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
             assert mock_http.call_count == 1
-            assert "scanned_count" not in result
+            # The walk's request cost was paid; the count is on every
+            # result, not only the since-filtered ones.
+            assert result["scanned_count"] == len(REVIEW_COMMENTS)
             query = mock_http.call_args[1].get("query") or mock_http.call_args[0][2]
             assert query["per_page"] == "50"
+
+    def test_full_window_probes_second_page(self):
+        # A full window page cannot prove completeness -- 58 records
+        # behind a 50-record window look like a complete thread. A
+        # non-empty probe means records older than the window exist.
+        page = [_rc(i, f"2026-03-26T10:{i:02d}:00Z") for i in range(50)]
+        older = [_rc(100 + i, f"2026-03-25T10:{i:02d}:00Z") for i in range(8)]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page, {}), (200, older, {})],
+        ) as mock_http:
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            assert mock_http.call_count == 2
+            assert result["count"] == 50
+            assert result["truncated"] is True
+            assert "truncated_cause" not in result
+            assert result["scanned_count"] == 50 + 8  # window page + probe
+            # The probe's records are diagnostic, not data: they sit
+            # past the window the caller asked for.
+            assert all(c["id"] < 100 for c in result["comments"])
+
+    def test_window_exactly_full_is_not_truncated(self):
+        # A thread that ends exactly at the window size: the probe
+        # page comes back empty, so the result is complete.
+        page = [_rc(i, f"2026-03-26T10:{i:02d}:00Z") for i in range(50)]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page, {}), (200, [], {})],
+        ) as mock_http:
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            assert mock_http.call_count == 2
+            assert result["count"] == 50
+            assert "truncated" not in result
+
+    def test_full_window_probe_failure_reports_probe_failed(self):
+        # A failed probe proves nothing: completeness stays unknown
+        # (its own cause -- retry the call), and the failed
+        # response's quota measurement rides along.
+        page = [_rc(i, f"2026-03-26T10:{i:02d}:00Z") for i in range(50)]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page, {}), (403, {"message": "rate limited"}, {"x-ratelimit-remaining": "5"})],
+        ):
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            assert result["count"] == 50
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "probe_failed"
+            assert result["_rate_limit_remaining"] == 5
+
+    def test_full_window_probe_transport_failure_keeps_last_quota(self):
+        # A transport failure carries no quota measurement at all;
+        # the window page is then the freshest one the call saw, so
+        # its measurement must survive instead of being replaced by
+        # nothing.
+        page = [_rc(i, f"2026-03-26T10:{i:02d}:00Z") for i in range(50)]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[
+                (200, page, {"x-ratelimit-remaining": "42"}),
+                (0, {"error": "request failed"}, {}),
+            ],
+        ):
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            assert result["count"] == 50
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "probe_failed"
+            assert result["_rate_limit_remaining"] == 42
+
+    def test_full_window_probe_refreshes_rate_limit(self):
+        # The no-since overflow probe is the freshest quota
+        # measurement that call sees; its headers must survive into
+        # the result like the cap probes' do.
+        page = [_rc(i, f"2026-03-26T10:{i:02d}:00Z") for i in range(50)]
+        older = [_rc(100 + i, f"2026-03-25T10:{i:02d}:00Z") for i in range(8)]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page, {}), (200, older, {"x-ratelimit-remaining": "42"})],
+        ):
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            assert result["_rate_limit_remaining"] == 42
 
     def test_naive_since_treated_as_utc(self):
         with _mock_http(200, [_rc(1, "2026-03-26T08:00:00Z"), _rc(2, "2026-03-26T07:00:00Z")]):

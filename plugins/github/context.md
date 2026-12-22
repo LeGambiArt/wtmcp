@@ -105,7 +105,9 @@ When pagination itself is cut short:
 
 Cost note: a page walk's request count grows with the TOTAL
   thread length, not with `max_results` — review comments without
-  `since` fetch a single page; `github_get_pr_reviews` and
+  `since` fetch a single page (plus one probe page when that
+  page comes back full, proving whether older records exist);
+  `github_get_pr_reviews` and
   `github_get_comments` walk every page (up to 11 requests) on
   every call, because their endpoints expose no newest-first
   ordering. On long threads prefer `since` over large traversals.

@@ -213,17 +213,17 @@ tools:
       first. Shows the file path, line number, commenter, and body
       (bodies longer than 1500 bytes are clipped, marked inline).
       Diff hunk context is included only when include_hunks is set,
-      which may produce large output. With since, the result
-      carries scanned_count; truncated (no cause) means more
-      comments match than the window; truncated with cause
+      which may produce large output. The result carries
+      scanned_count on every call; truncated (no cause) means
+      more comments exist than the window; truncated with cause
       "page_cap" means matches exist past the walked cap (on the
-      newest-first walk, comments older than it were not
+      newest-first since walk, comments older than it were not
       collected -- narrow with a newer since); with cause
       "probe_failed" the completeness probe request itself failed
-      -- completeness unknown, retry the call. Records whose
-      timestamp is missing or unparseable are excluded by the
-      filter and counted in skipped_count. These are comments
-      attached to specific lines of code, not general
+      -- completeness unknown, retry the call. With a since
+      filter, records whose timestamp is missing or unparseable
+      are excluded and counted in skipped_count. These are
+      comments attached to specific lines of code, not general
       conversation comments.
     params:
       repo:

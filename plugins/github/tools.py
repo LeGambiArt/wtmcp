@@ -634,6 +634,7 @@ def get_pr_review_comments(params):
     page_cap = False
     probe_failed = False
     skipped = 0
+    overflow = False
     page = 1
     while True:
         query = dict(base_query)
@@ -674,6 +675,30 @@ def get_pr_review_comments(params):
 
         if since_dt is None:
             comments = records[:max_results]
+            if len(records) >= per_page:
+                # A full window page cannot prove completeness: a
+                # 58-comment thread behind a 50-record window looks
+                # exactly like a complete 50-comment thread. Probe
+                # one page deeper; a non-empty probe means records
+                # older than the window exist. The probe's own
+                # records are diagnostic, not data -- they sit past
+                # the window the caller asked for. A FAILED probe
+                # proves nothing: completeness stays unknown, which
+                # gets its own cause, and the failed response's
+                # quota measurement rides along.
+                probe_q = dict(query)
+                probe_q["page"] = "2"
+                p_status, p_body, p_headers = handler.http("GET", path, query=probe_q)
+                if 200 <= p_status < 300 and isinstance(p_body, list):
+                    headers = p_headers  # freshest rate-limit measurement
+                    scanned += len(p_body)
+                    overflow = bool(p_body)
+                else:
+                    # A transport failure carries no measurement;
+                    # the window page is then the freshest one the
+                    # call saw, so keep it.
+                    headers = p_headers or headers
+                    probe_failed = True
             break
 
         skipped += sum(1 for r in records if _parse_iso8601(r["created_at"]) is None)
@@ -724,29 +749,30 @@ def get_pr_review_comments(params):
         page += 1
 
     shown = comments[:max_results]
-    result = {"count": len(shown), "comments": shown}
-    if since_dt is not None:
-        result["scanned_count"] = scanned
-        if skipped:
-            # Records with missing or unparseable timestamps are
-            # excluded by the filter; without a count, a changed
-            # timestamp contract would surface as silently shorter
-            # results.
-            result["skipped_count"] = skipped
-        if page_cap:
-            result["truncated"] = True
-            result["truncated_cause"] = "page_cap"
-        elif probe_failed:
-            # The probe could not establish completeness: unknown is
-            # a different fact than "more data exists" and gets its
-            # own cause -- the caller retries the call instead of
-            # narrowing the window.
-            result["truncated"] = True
-            result["truncated_cause"] = "probe_failed"
-        elif len(comments) > max_results:
-            # Complete traversal, but more matches than the window:
-            # distinguishable from "all matches returned".
-            result["truncated"] = True
+    # scanned_count is on every result: the walk's request cost was
+    # paid regardless of how much fits the window.
+    result = {"count": len(shown), "comments": shown, "scanned_count": scanned}
+    if skipped:
+        # Records with missing or unparseable timestamps are
+        # excluded by the filter; without a count, a changed
+        # timestamp contract would surface as silently shorter
+        # results.
+        result["skipped_count"] = skipped
+    if page_cap:
+        result["truncated"] = True
+        result["truncated_cause"] = "page_cap"
+    elif probe_failed:
+        # The probe could not establish completeness: unknown is a
+        # different fact than "more data exists" and gets its own
+        # cause -- the caller retries the call instead of narrowing
+        # the window.
+        result["truncated"] = True
+        result["truncated_cause"] = "probe_failed"
+    elif len(comments) > max_results or overflow:
+        # More records than the window: with since the walk saw
+        # everything and the overflow is exact; without it the
+        # probe proved records older than the window exist.
+        result["truncated"] = True
     _check_rate_limit(headers, result)
     return result
 
