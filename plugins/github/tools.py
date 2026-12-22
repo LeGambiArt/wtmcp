@@ -292,15 +292,28 @@ def _http_error(status, body):
 
 
 def _check_rate_limit(headers, result):
-    """Add rate limit warning if remaining calls are low."""
-    remaining = headers.get("x-ratelimit-remaining") or headers.get("X-RateLimit-Remaining")
+    """Add rate limit warning if remaining calls are low.
+
+    The proxy hands headers over as Go's canonical MIME casing
+    (X-Ratelimit-Remaining), so the lookup matches
+    case-insensitively: exact-case lookups missed the canonical
+    form on every path, and the signal never propagated. A value
+    the int() cannot read is logged rather than swallowed -- a
+    proxy contract change must not kill the signal invisibly,
+    exactly in the low-quota case where it matters.
+    """
+    remaining = None
+    for key, value in headers.items():
+        if key.lower() == "x-ratelimit-remaining":
+            remaining = value
+            break
     if remaining is not None:
         try:
             remaining_int = int(remaining)
             if remaining_int < _RATE_LIMIT_WARN:
                 result["_rate_limit_remaining"] = remaining_int
         except (ValueError, TypeError):
-            pass
+            handler.log(f"unparseable x-ratelimit-remaining value: {remaining!r}")
 
 
 def _validate_org(org):

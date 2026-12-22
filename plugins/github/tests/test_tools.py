@@ -613,6 +613,28 @@ class TestGetPrReviews:
             assert result["count"] == 50
             assert result["_rate_limit_remaining"] == 42
 
+    def test_rate_limit_header_casing_matches_canonical_form(self):
+        # The proxy delivers Go's canonical MIME casing
+        # (X-Ratelimit-Remaining) -- an exact-case lookup for any
+        # other spelling silently drops the signal on every path.
+        page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page, {}), (200, page[:42], {"X-Ratelimit-Remaining": "42"})],
+        ):
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            assert result["_rate_limit_remaining"] == 42
+
     def test_probe_query_carries_walk_context_and_rate_limit(self):
         # The probe must fetch page _MAX_PAGES+1 at per_page=100 (a
         # probe that refetched page 1 would always see records and
@@ -2071,6 +2093,22 @@ class TestRateLimit:
         with _mock_cache_get(None), _mock_http(200, PR_RESPONSE, {"X-RateLimit-Remaining": "4999"}), _mock_cache_set():
             result = tools.get_pr({"repo": "org/repo", "pr_number": 42})
             assert "_rate_limit_remaining" not in result
+
+    def test_unparseable_value_is_logged_not_swallowed(self):
+        # A value int() cannot read must not vanish silently: the
+        # quota signal this plugin works hard to propagate would
+        # die invisibly on a proxy contract change, exactly in the
+        # low-quota case where it matters.
+        with patch.object(handler, "log") as mock_log:
+            with (
+                _mock_cache_get(None),
+                _mock_http(200, PR_RESPONSE, {"X-RateLimit-Remaining": "soon"}),
+                _mock_cache_set(),
+            ):
+                result = tools.get_pr({"repo": "org/repo", "pr_number": 42})
+            assert "_rate_limit_remaining" not in result
+            assert mock_log.called
+            assert "soon" in mock_log.call_args[0][0]
 
 
 # --- github_get_file_contents ---
