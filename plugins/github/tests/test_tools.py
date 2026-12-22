@@ -1,10 +1,15 @@
 """Unit tests for GitHub plugin tools."""
 
+import ast
 import base64
+import inspect
+import json
+import os
 from unittest.mock import patch
 
 import handler
 import tools
+import yaml
 
 
 def _mock_http(status, body, headers=None):
@@ -335,6 +340,74 @@ class TestGetPrReviews:
             assert result["reviews"][0]["state"] == "APPROVED"
 
 
+# --- github_get_pr_review_comments ---
+
+
+REVIEW_COMMENTS = [
+    {
+        "id": 400,
+        "user": {"login": "bob"},
+        "path": "src/app.py",
+        "line": 10,
+        "side": "RIGHT",
+        "diff_hunk": "@@ -1,2 +1,3 @@\nline",
+        "body": "Newest comment",
+        "created_at": "2026-03-26T10:00:00Z",
+        "in_reply_to_id": None,
+    },
+    {
+        "id": 300,
+        "user": {"login": "alice"},
+        "path": "src/app.py",
+        "line": 3,
+        "side": "RIGHT",
+        "diff_hunk": "@@ -1,2 +1,3 @@\nline",
+        "body": "Older comment",
+        "created_at": "2026-03-25T10:00:00Z",
+        "in_reply_to_id": None,
+    },
+]
+
+
+class TestGetPrReviewComments:
+    def test_basic_newest_first_order_preserved(self):
+        with _mock_http(200, REVIEW_COMMENTS):
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            assert result["count"] == 2
+            assert [c["id"] for c in result["comments"]] == [400, 300]
+            first = result["comments"][0]
+            assert first["user"] == "bob"
+            assert first["path"] == "src/app.py"
+            assert first["line"] == 10
+            assert first["side"] == "RIGHT"
+            assert first["diff_hunk"].startswith("@@")
+            assert first["body"] == "Newest comment"
+            assert first["created_at"] == "2026-03-26T10:00:00Z"
+
+    def test_query_sorts_newest_first(self):
+        with _mock_http(200, REVIEW_COMMENTS) as mock_http:
+            tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            query = mock_http.call_args[1].get("query") or mock_http.call_args[0][2]
+            # Bare direction=desc is ignored by GitHub -- sort must
+            # accompany direction for newest-first ordering.
+            assert query["sort"] == "created"
+            assert query["direction"] == "desc"
+            assert query["per_page"] == "50"
+
+    def test_max_results_caps_the_count(self):
+        with _mock_http(200, REVIEW_COMMENTS) as mock_http:
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42, "max_results": 1})
+            assert result["count"] == 1
+            assert result["comments"][0]["id"] == 400
+            query = mock_http.call_args[1].get("query") or mock_http.call_args[0][2]
+            assert query["per_page"] == "1"
+
+    def test_error_status(self):
+        with _mock_http(404, {"message": "Not Found"}):
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            assert "error" in result
+
+
 # --- github_get_comments ---
 
 
@@ -653,3 +726,79 @@ class TestListCommits:
         with _mock_cache_get(None), _mock_http(200, resp), _mock_cache_set():
             result = tools.list_commits({"repo": "org/repo"})
         assert result["commits"][0]["author"] == "Bob"
+
+
+# --- plugin.yaml / handler parity ---
+
+
+# AST-derived: a hand-maintained param map can drift silently (a
+# handler param nobody adds to the map passes the test forever);
+# deriving the expectation from the handlers' own params[...] and
+# params.get(...) reads closes that hole on both sides -- an
+# undeclared handler param and an unread yaml param both fail.
+
+
+def _manifest_params():
+    manifest_path = os.path.join(os.path.dirname(__file__), "..", "plugin.yaml")
+    with open(manifest_path) as f:
+        manifest = yaml.safe_load(f)
+    return {t["name"]: t["params"] for t in manifest["tools"]}
+
+
+def _param_reads(func):
+    """Enumerate params[...] and params.get(...) reads of a handler.
+
+    Merge policy: any .get read makes the key optional (default from
+    the .get literal, if any); a Subscript-only read is required. A
+    guarded params["x"] behind params.get("x") is not None therefore
+    stays optional-no-default.
+    """
+    tree = ast.parse(inspect.getsource(func))
+    optional = {}  # key -> literal default (None when .get has no fallback)
+    required = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "params"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+        ):
+            key = node.args[0].value
+            if key not in optional:
+                optional[key] = None
+            if len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
+                optional[key] = node.args[1].value
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "params"
+            and isinstance(node.slice, ast.Constant)
+        ):
+            required.add(node.slice.value)
+    return {key: {"optional": key in optional, "default": optional.get(key)} for key in optional.keys() | required}
+
+
+class TestPluginYamlParity:
+    HANDLERS = {
+        "github_get_pr_reviews": tools.get_pr_reviews,
+        "github_get_pr_review_comments": tools.get_pr_review_comments,
+        "github_get_comments": tools.get_comments,
+    }
+
+    def test_declared_params_match_handler_reads(self):
+        manifest = _manifest_params()
+        for tool_name, func in self.HANDLERS.items():
+            reads = _param_reads(func)
+            declared = manifest[tool_name]
+            assert set(declared) == set(reads), tool_name
+            for param, info in reads.items():
+                assert declared[param].get("required", False) == (not info["optional"]), (
+                    f"{tool_name}.{param} required flag vs handler"
+                )
+                if info["optional"] and info["default"] is not None:
+                    assert declared[param].get("default") == info["default"], (
+                        f"{tool_name}.{param} declared default does not match handler"
+                    )

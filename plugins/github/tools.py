@@ -442,7 +442,11 @@ def get_pr_review_comments(params):
     status, body, headers = handler.http(
         "GET",
         f"/repos/{owner}/{name}/pulls/{pr_number}/comments",
-        query={"per_page": str(max_results)},
+        query={
+            "sort": "created",
+            "direction": "desc",
+            "per_page": str(max_results),
+        },
     )
     if status < 200 or status >= 300 or not isinstance(body, list):
         return _http_error(status, body)

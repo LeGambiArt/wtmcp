@@ -192,9 +192,9 @@ tools:
   - name: github_get_pr_review_comments
     access: read
     description: >
-      List inline code review comments on a pull request. Shows the
-      diff hunk, file path, line number, commenter, body, and
-      reactions. These are comments attached to specific lines of
+      List inline code review comments on a pull request, newest
+      first. Shows the diff hunk, file path, line number, commenter,
+      and body. These are comments attached to specific lines of
       code, not general conversation comments.
     params:
       repo:
@@ -207,6 +207,7 @@ tools:
       max_results:
         type: integer
         default: 50
+        description: "Number of most recent comments to return (max 100)"
 
   - name: github_get_comments
     access: read
