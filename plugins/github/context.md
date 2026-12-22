@@ -68,6 +68,43 @@ Both `since` filters are ISO-8601 timestamps; naive values are
 read as UTC, and the `Z`-suffixed timestamps these tools emit can
 be echoed back directly, e.g. `2026-12-11T08:28:00Z`.
 
+The listing tools CLIP comment bodies at 1500 bytes (flagged
+`body_clipped`). Two fetch tools recover the full text:
+
+- `github_get_review_details(repo, pr_number, review_id)`: all
+  inline comments submitted as part of one review (ids from
+  `github_get_pr_reviews`), newest-first window, full bodies.
+- `github_get_comment_thread(repo, pr_number, comment_id)`: one
+  inline comment thread -- the top comment plus its replies
+  (a reply id re-roots to its parent), replies newest first,
+  full bodies. The REST API has no per-thread listing, so this
+  walks the PR's whole inline-comment listing; on long PRs
+  prefer `github_get_review_details` when you hold a review id.
+
+A third fetch tool recovers what the listings clip at the
+review level: `github_get_review(repo, pr_number, review_id)`
+returns one review with its summary body IN FULL (the listing
+clips review bodies at 1500 bytes; this is the recovery path,
+one request).
+
+Both comment fetch tools bound their response by a serialized-byte
+budget (~350KB), not by `max_results` alone: full bodies for the
+newest records are kept whole and the rest are dropped with
+`truncated_cause: "byte_budget"`. The dropped records are NOT
+reachable by narrowing `max_results` -- the slice is newest-first
+and there is no offset, so a narrower request returns the same
+newest records. To recover a specific dropped comment, fetch its
+thread with `github_get_comment_thread` (a reply id re-roots to
+its parent). A single record that alone crosses the budget
+comes back with its body clipped and flagged `body_clipped` --
+for the thread tool's requested comment that is the rule, not
+the exception: it is never dropped. The clip bounds the
+JSON-escaped form, not raw UTF-8: escaped non-ASCII inflates up
+to 3x, so a raw-byte clip would overshoot the budget. When a
+page cap and a byte budget both apply, `truncated_cause` reports
+`page_cap` -- the walk-level cause -- and the byte drops are
+implied.
+
 When pagination itself is cut short:
 
 - `truncated: true` (no `truncated_cause`): matches outnumber the
@@ -76,13 +113,15 @@ When pagination itself is cut short:
   -- records the walk saw, probe pages included. The walk's
   request cost was paid regardless of how much fits the window or
   whether the call succeeded.
-- `truncated: true` + `truncated_cause: "page_cap"` +
-  `scanned_count`: the page walk hit its 1000-record cap and the
+- `truncated: true` + `truncated_cause: "page_cap"`: the page walk
+  hit its 1000-record cap and the
   probe page past it held matching records. Which side is missing
   depends on the walk's direction:
-  `github_get_pr_reviews` and `github_get_comments` walk
-  chronologically, so only the OLDEST 1000 records were scanned
-  and the thread's NEWEST records are NOT included; narrow with
+  `github_get_pr_reviews`, `github_get_comments`, and the two
+  fetch tools (`github_get_review_details`,
+  `github_get_comment_thread`) walk chronologically, so only
+  the OLDEST 1000 records were scanned and the NEWEST records
+  are NOT included; narrow with
   `since` where available.
   `github_get_pr_review_comments(since=...)` walks newest-first,
   so the NEWEST records were scanned and OLDER matches past the
@@ -114,12 +153,14 @@ Cost note: a page walk's request count grows with the TOTAL
 
 Comment bodies are clipped at 1500 UTF-8 bytes and diff hunks
   (when `include_hunks` is set) at 1024 bytes, marked inline in
-  the affected record. Clips bound the serialized size: a
-  100-record response stays under the server's output guard even
-  for multi-byte text. With `include_hunks` on a 100-record
-  thread of non-Latin text the serialize-to-JSON form can still
-  approach that guard — prefer `max_results` < 100 with hunks on
-  such threads.
+  the affected record and flagged `body_clipped` /
+  `diff_hunk_clipped` (the inline marker is plain text inside an
+  untrusted field and can be forged by a comment author; the flag
+  cannot). Clips bound the serialized size: a 100-record response
+  stays under the server's output guard even for multi-byte text.
+  With `include_hunks` on a 100-record thread of non-Latin text the
+  serialize-to-JSON form can still approach that guard -- prefer
+  `max_results` < 100 with hunks on such threads.
 
 ## URLs
 

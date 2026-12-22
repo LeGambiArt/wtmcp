@@ -147,11 +147,23 @@ def log(message):
     print(f"github: {message}", file=sys.stderr)
 
 
-def main():
+def merged_tools():
+    """All dispatchable tools: the read tools plus the write tools.
+
+    Extracted from main() so the manifest/dispatch parity test can
+    hold the MERGE itself to account, not just the two name sets
+    separately -- dropping the update() here breaks every write
+    tool at runtime while both sets still look intact.
+    """
     from tools import TOOLS
     from tools_write import WRITE_TOOLS
 
     TOOLS.update(WRITE_TOOLS)
+    return TOOLS
+
+
+def main():
+    tools_map = merged_tools()
 
     log("handler starting")
     global _current_call_id
@@ -177,7 +189,7 @@ def main():
 
         if msg_type == "tool_call":
             tool = msg.get("tool")
-            handler_fn = TOOLS.get(tool)
+            handler_fn = tools_map.get(tool)
             if not handler_fn:
                 _send(
                     {

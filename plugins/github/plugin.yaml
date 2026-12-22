@@ -180,7 +180,7 @@ tools:
       List the most recent reviews on a pull request, newest first.
       Shows reviewer, state (APPROVED, CHANGES_REQUESTED, COMMENTED,
       DISMISSED), body (bodies longer than 1500 bytes are clipped,
-      marked inline), and submission date. Reviews older than the
+      marked inline and flagged body_clipped), and submission date. Reviews older than the
       newest max_results records are not returned. The walk covers
       the whole thread, so cost grows with total review count. When
       the walk reaches its 1000-record cap it probes one page past
@@ -211,7 +211,8 @@ tools:
     description: >
       List inline code review comments on a pull request, newest
       first. Shows the file path, line number, commenter, and body
-      (bodies longer than 1500 bytes are clipped, marked inline).
+      (bodies longer than 1500 bytes are clipped, marked
+      inline and flagged body_clipped).
       Diff hunk context is included only when include_hunks is set,
       which may produce large output. The result carries
       scanned_count on every call; truncated (no cause) means
@@ -240,10 +241,129 @@ tools:
       include_hunks:
         type: boolean
         default: false
-        description: "Include the diff hunk context for each comment (hunks longer than 1KB are clipped, marked inline)"
+        description: "Include the diff hunk context for each comment (hunks longer than 1KB are clipped, marked inline and flagged diff_hunk_clipped)"
       since:
         type: string
         description: "Only return comments CREATED at or after this ISO-8601 timestamp; if more matches exist than max_results, the response is marked truncated; records excluded for unparseable timestamps are counted in skipped_count"
+
+  - name: github_get_review
+    access: read
+    description: >
+      Fetch ONE review (the id comes from github_get_pr_reviews)
+      with its summary body IN FULL. The listing clips review
+      summary bodies at 1500 bytes; this is the recovery path for
+      a flagged (body_clipped) review body -- one request, the
+      review object bounds the response.
+    params:
+      repo:
+        type: string
+        required: true
+        description: "Repository as owner/repo"
+      pr_number:
+        type: integer
+        required: true
+      review_id:
+        type: integer
+        required: true
+        description: "Review id as listed by github_get_pr_reviews"
+
+  - name: github_get_review_details
+    access: read
+    description: >
+      List the inline comments submitted as part of ONE review
+      (review ids come from github_get_pr_reviews), newest first.
+      Bodies are returned in FULL -- this recovers the complete text
+      of a body the listing tools clipped (body_clipped flag). Diff
+      hunk context is included only when include_hunks is set,
+      which may produce large output. The walk covers the review's whole
+      comment listing, so request cost grows with the review's
+      size. Responses are bounded by a serialized-byte budget
+      (~350KB), so full bodies for the newest records are kept and
+      the rest are dropped: truncated (no cause) means more
+      comments exist than the window; truncated with cause
+      "byte_budget" means records were dropped for size
+      (dropped_count says how many) -- unreachable via this tool
+      (narrowing max_results returns the same newest records),
+      so recover a specific top-level comment with
+      github_get_comment_thread; with cause "probe_failed" the
+      completeness probe request itself failed -- completeness
+      unknown, retry the call; with cause "page_cap"
+      (with scanned_count, records seen) only the OLDEST 1000
+      records were walked and the review's NEWEST comments are
+      NOT included. Cause precedence when
+      several apply: page_cap, then probe_failed, then
+      byte_budget (dropped_count still reports the drops). A record that alone crosses the
+      budget comes back with its body clipped and flagged
+      body_clipped.
+    params:
+      repo:
+        type: string
+        required: true
+        description: "Repository as owner/repo"
+      pr_number:
+        type: integer
+        required: true
+      review_id:
+        type: integer
+        required: true
+        description: "Review id as listed by github_get_pr_reviews"
+      max_results:
+        type: integer
+        default: 100
+        description: "Number of most recent comments to return (max 100)"
+      include_hunks:
+        type: boolean
+        default: false
+        description: "Include the diff hunk context for each comment (hunks longer than 1KB are clipped, marked inline and flagged diff_hunk_clipped)"
+
+  - name: github_get_comment_thread
+    access: read
+    description: >
+      Fetch ONE inline review-comment thread: the top comment and
+      its replies (the comment id comes from github_get_pr_review_comments
+      records; a reply id works too and re-roots to its parent). It
+      is the same id github_reply_to_review_comment replies to.
+      Bodies are returned in FULL -- this recovers the complete
+      text of a body the listing tools clipped (body_clipped flag);
+      keep max_results small if the response is too large. Replies
+      are returned newest first. Diff hunk context is included only
+      when include_hunks is set, which may produce large output.
+      truncated (no cause) means more replies exist than the
+      window; with cause "probe_failed" the completeness probe
+      request itself failed -- completeness unknown, retry the
+      call; "byte_budget" replies were dropped for
+      size (dropped_count says how many; narrowing max_results
+      returns the same newest replies, and dropped replies are
+      NOT individually recoverable -- the tool always returns
+      the newest replies that fit); with cause "page_cap" (with
+      scanned_count) only the OLDEST 1000 records were walked
+      and the listing's NEWEST records are NOT included, so
+      replies may be missing. The thread's top comment is never
+      dropped: alone over the budget its body is clipped and
+      flagged body_clipped. A reply id re-roots to its parent,
+      and replies themselves follow the budget -- dropped replies
+      are not individually recoverable.
+      Cost: walks the pull request's whole inline-comment listing.
+    params:
+      repo:
+        type: string
+        required: true
+        description: "Repository as owner/repo"
+      pr_number:
+        type: integer
+        required: true
+      comment_id:
+        type: integer
+        required: true
+        description: "Top-level review comment id (a reply id also works)"
+      max_results:
+        type: integer
+        default: 100
+        description: "Number of most recent replies to return (max 100)"
+      include_hunks:
+        type: boolean
+        default: false
+        description: "Include the diff hunk context for each comment (hunks longer than 1KB are clipped, marked inline and flagged diff_hunk_clipped)"
 
   - name: github_get_comments
     access: read
@@ -251,7 +371,7 @@ tools:
       List the most recent conversation comments on an issue or pull
       request (not inline review comments), newest first. Shows
       commenter, body (bodies longer than 1500 bytes are clipped,
-      marked inline), and date. The walk covers the whole thread, so
+      marked inline and flagged body_clipped), and date. The walk covers the whole thread, so
       cost grows with total comment count. Comments older than the
       newest max_results records are not returned. With a since
       filter or on very long threads, truncated (no cause) means
