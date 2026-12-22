@@ -398,6 +398,54 @@ class TestGetPrReviews:
             assert result["count"] == 10
             assert result["reviews"][0]["id"] == 119
 
+    def test_walker_probe_failure_reports_probe_failed(self):
+        # The shared walker's probe-failure branch: completeness is
+        # unknown -- NOT the same fact as "more data exists" -- and
+        # the failed response's quota measurement must survive.
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        pages = [(200, full_page, {})] * tools._MAX_PAGES + [
+            (429, {"message": "rate limited"}, {"x-ratelimit-remaining": "7"})
+        ]
+        with patch.object(handler, "http", side_effect=pages):
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "probe_failed"
+            assert result["_rate_limit_remaining"] == 7
+
+    def test_walker_probe_transport_failure_keeps_last_quota(self):
+        # A transport failure carries no quota measurement at all;
+        # the walk's last page is then the freshest one the call saw,
+        # so its measurement must survive instead of being replaced
+        # by nothing.
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        pages = [(200, full_page, {"x-ratelimit-remaining": "42"})] * tools._MAX_PAGES + [
+            (0, {"error": "request failed"}, {})
+        ]
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "probe_failed"
+            assert result["_rate_limit_remaining"] == 42
+
     def test_page_cap_marks_truncated(self):
         full_page = [
             {
@@ -455,6 +503,31 @@ class TestGetPrReviews:
                 result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42, "max_results": bad})
                 assert result["count"] == 1, bad
                 assert result["comments"][0]["id"] == 59  # the newest record
+
+    def test_probe_query_carries_walk_context_and_rate_limit(self):
+        # The probe must fetch page _MAX_PAGES+1 at per_page=100 (a
+        # probe that refetched page 1 would always see records and
+        # always claim page_cap), and its response is the freshest
+        # quota measurement -- the headers must survive into the
+        # result.
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        pages = [(200, full_page, {})] * tools._MAX_PAGES + [(200, full_page[:1], {"x-ratelimit-remaining": "42"})]
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            probe = mock_http.call_args_list[-1][1].get("query") or mock_http.call_args_list[-1][0][2]
+            assert probe["page"] == str(tools._MAX_PAGES + 1)
+            assert probe["per_page"] == "100"
+            assert result["_rate_limit_remaining"] == 42
 
     def test_mid_loop_failure_fails_whole_call(self):
         full_page = [
@@ -1118,6 +1191,33 @@ class TestGetComments:
             assert result["count"] == 1
             assert result["comments"][0]["user"] == "alice"
 
+    def test_probe_query_carries_since_and_walk_context(self):
+        # A probe rebuilt without the base query would drop since:
+        # the endpoint ignores sort/direction, so the probe would
+        # return the thread's OLDEST records, see them as non-empty,
+        # and set a false page_cap.
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "alice"},
+                "body": "x",
+                "created_at": "2026-03-26T10:00:00Z",
+                "updated_at": "2026-03-26T10:00:00Z",
+                "author_association": "MEMBER",
+            }
+            for i in range(100)
+        ]
+        pages = [(200, full_page, {})] * (tools._MAX_PAGES + 1)
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            tools.get_comments({"repo": "org/repo", "issue_number": 10, "since": "2026-03-26T00:00:00Z"})
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            for call in mock_http.call_args_list:
+                query = call[1].get("query") or call[0][2]
+                assert query["since"] == "2026-03-26T00:00:00Z"
+                assert query["per_page"] == "100"
+            probe = mock_http.call_args_list[-1][1].get("query") or mock_http.call_args_list[-1][0][2]
+            assert probe["page"] == str(tools._MAX_PAGES + 1)
+
     def test_max_results_clamped_at_bottom(self):
         # 0 must not return an empty window after a full walk, and a
         # negative must not slice from the end and drop the NEWEST
@@ -1173,6 +1273,32 @@ class TestGetComments:
             query = mock_http.call_args[1].get("query") or mock_http.call_args[0][2]
             assert query["since"] == "2026-03-26T12:00:00Z"
 
+    def test_since_carried_on_every_walk_page(self):
+        # The filter must ride the query on continuation pages and
+        # probe pages alike: a page-2 fetch without it would return
+        # the thread's OLDEST comments, silently widening the result.
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "alice"},
+                "body": "x",
+                "created_at": "2026-03-26T10:00:00Z",
+                "updated_at": "2026-03-26T10:00:00Z",
+                "author_association": "MEMBER",
+            }
+            for i in range(100)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, full_page, {}), (200, full_page[:40], {})],
+        ) as mock_http:
+            tools.get_comments({"repo": "org/repo", "issue_number": 10, "since": "2026-03-26T00:00:00Z"})
+            assert mock_http.call_count == 2
+            for call in mock_http.call_args_list:
+                query = call[1].get("query") or call[0][2]
+                assert query["since"] == "2026-03-26T00:00:00Z"
+
     @pytest.mark.parametrize(
         "since,expected",
         [
@@ -1189,6 +1315,14 @@ class TestGetComments:
             assert result["count"] == 0
             query = mock_http.call_args[1].get("query") or mock_http.call_args[0][2]
             assert query["since"] == expected
+
+    def test_subsecond_since_forwarded_exactly(self):
+        # Fractional input must round-trip: a strftime-formatted
+        # value would truncate to whole seconds and widen the filter.
+        with _mock_http(200, []) as mock_http:
+            tools.get_comments({"repo": "org/repo", "issue_number": 10, "since": "2026-12-11T10:00:00.123456Z"})
+            query = mock_http.call_args[1].get("query") or mock_http.call_args[0][2]
+            assert query["since"] == "2026-12-11T10:00:00.123456Z"
 
     def test_malformed_since_is_validation_error(self):
         result = tools.get_comments({"repo": "org/repo", "issue_number": 10, "since": "yesterday"})

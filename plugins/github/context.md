@@ -72,6 +72,9 @@ When pagination itself is cut short:
 
 - `truncated: true` (no `truncated_cause`): matches outnumber the
   `max_results` window but all of them were seen.
+- `scanned_count`: on every walk result -- records the walk saw,
+  probe pages included. The walk's request cost was paid regardless
+  of how much fits the window.
 - `truncated: true` + `truncated_cause: "page_cap"` +
   `scanned_count`: the page walk hit its 1000-record cap and the
   probe page past it held matching records. Which side is missing

@@ -77,6 +77,77 @@ def _parse_since(value):
     return parsed, None
 
 
+class _WalkFailed(Exception):
+    """Mid-walk HTTP failure; the whole call fails rather than
+    return a silently partial result.
+
+    Carries the failing response's (status, body, headers) so the
+    caller can build an error result from them.
+    """
+
+    def __init__(self, status, body, headers):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.body = body
+        self.headers = headers
+
+
+def _walk_ascending(path, base_query, record_fn):
+    """Walk a chronologically-ascending listing to its end.
+
+    Returns (records, scanned_count, page_cap, probe_failed, headers)
+    with records in ascending order. page_cap is True when the walk
+    stopped at _MAX_PAGES and a probe page past the cap held records;
+    probe_failed is True when that probe request itself failed, so
+    completeness stays unknown -- a different fact than "more data
+    exists", and the failed response's quota measurement still rides
+    in the returned headers. A full page at the cap does not prove
+    the listing continues: a thread of exactly 1000 records ends on
+    a full page, and the probe is spent only when the cap was
+    reached. Raises _WalkFailed on any page's HTTP failure; records
+    from earlier pages are discarded.
+    """
+    records = []
+    scanned = 0
+    page_cap = False
+    probe_failed = False
+    page = 1
+    while True:
+        query = dict(base_query)
+        query["per_page"] = "100"
+        if page > 1:
+            query["page"] = str(page)
+        status, body, headers = handler.http("GET", path, query=query)
+        if status < 200 or status >= 300 or not isinstance(body, list):
+            raise _WalkFailed(status, body, headers)
+        records.extend(record_fn(r) for r in body)
+        scanned += len(body)
+        if len(body) < 100:
+            break
+        if page >= _MAX_PAGES:
+            probe_q = dict(query)
+            probe_q["page"] = str(page + 1)
+            p_status, p_body, p_headers = handler.http("GET", path, query=probe_q)
+            if 200 <= p_status < 300 and isinstance(p_body, list):
+                headers = p_headers  # freshest rate-limit measurement
+                scanned += len(p_body)
+                page_cap = len(p_body) > 0
+            else:
+                # A transport failure carries no measurement; the
+                # walk's last page is then the freshest one the call
+                # saw, so keep it.
+                headers = p_headers or headers
+                probe_failed = True
+            break
+        page += 1
+    return records, scanned, page_cap, probe_failed, headers
+
+
+def _walk_error(failure):
+    """Error result for a failed walk."""
+    return _http_error(failure.status, failure.body)
+
+
 def _http_error(status, body):
     """Format an HTTP error response."""
     msg = f"HTTP {status}"
@@ -466,6 +537,19 @@ def get_pr_files(params):
     return result
 
 
+def _review_record(r):
+    record = {
+        "id": r.get("id"),
+        "user": (r.get("user") or {}).get("login", ""),
+        "state": r.get("state"),
+        "submitted_at": r.get("submitted_at"),
+    }
+    record["body"], body_clipped = _clip_text(r.get("body", ""), _MAX_COMMENT_BODY_BYTES)
+    if body_clipped:
+        record["body_clipped"] = True
+    return record
+
+
 def get_pr_reviews(params):
     """List reviews on a PR, newest first."""
     repo = params["repo"]
@@ -474,52 +558,12 @@ def get_pr_reviews(params):
     _validate_repo(repo)
     owner, name = _split_repo(repo)
 
-    path = f"/repos/{owner}/{name}/pulls/{pr_number}/reviews"
-    reviews = []
-    scanned = 0
-    page_cap = False
-    page = 1
-    while True:
-        query = {"per_page": "100"}
-        if page > 1:
-            query["page"] = str(page)
-        status, body, headers = handler.http("GET", path, query=query)
-        if status < 200 or status >= 300 or not isinstance(body, list):
-            # Fail the whole call rather than return what earlier
-            # pages collected.
-            return _http_error(status, body)
-        for r in body:
-            record = {
-                "id": r.get("id"),
-                "user": (r.get("user") or {}).get("login", ""),
-                "state": r.get("state"),
-                "submitted_at": r.get("submitted_at"),
-            }
-            record["body"], body_clipped = _clip_text(r.get("body", ""), _MAX_COMMENT_BODY_BYTES)
-            if body_clipped:
-                record["body_clipped"] = True
-            reviews.append(record)
-        scanned += len(body)
-        if len(body) < 100:
-            break
-        if page >= _MAX_PAGES:
-            # A full page 10 does not prove the listing continues:
-            # a thread of exactly 1000 records ends on a full page.
-            # Probe one page past the cap before claiming page_cap;
-            # the +1 request is spent only when the cap was reached.
-            # A failed probe keeps today's conservative marker --
-            # the probe is diagnostic, not data.
-            probe_q = dict(query)
-            probe_q["page"] = str(page + 1)
-            p_status, p_body, p_headers = handler.http("GET", path, query=probe_q)
-            if 200 <= p_status < 300 and isinstance(p_body, list):
-                headers = p_headers  # freshest rate-limit measurement
-                scanned += len(p_body)
-                page_cap = len(p_body) > 0
-            else:
-                page_cap = True
-            break
-        page += 1
+    try:
+        reviews, scanned, page_cap, probe_failed, headers = _walk_ascending(
+            f"/repos/{owner}/{name}/pulls/{pr_number}/reviews", {}, _review_record
+        )
+    except _WalkFailed as failure:
+        return _walk_error(failure)
 
     # The endpoint lists chronologically; walk, reverse, keep the
     # newest slice. On a page cap the walk covered only the oldest
@@ -527,11 +571,15 @@ def get_pr_reviews(params):
     # is marked truncated accordingly.
     reviews.reverse()
     shown = reviews[:max_results]
-    result = {"count": len(shown), "reviews": shown}
+    # scanned_count is on every result: the walk's request cost was
+    # paid regardless of how much fits the window.
+    result = {"count": len(shown), "reviews": shown, "scanned_count": scanned}
     if page_cap:
         result["truncated"] = True
         result["truncated_cause"] = "page_cap"
-        result["scanned_count"] = scanned
+    elif probe_failed:
+        result["truncated"] = True
+        result["truncated_cause"] = "probe_failed"
     elif len(reviews) > max_results:
         # Complete traversal, but more records than the window:
         # distinguishable from "everything returned".
@@ -684,6 +732,20 @@ def get_pr_review_comments(params):
     return result
 
 
+def _issue_comment_record(c):
+    record = {
+        "id": c.get("id"),
+        "user": (c.get("user") or {}).get("login", ""),
+        "created_at": c.get("created_at"),
+        "updated_at": c.get("updated_at"),
+        "association": c.get("author_association", ""),
+    }
+    record["body"], body_clipped = _clip_text(c.get("body", ""), _MAX_COMMENT_BODY_BYTES)
+    if body_clipped:
+        record["body_clipped"] = True
+    return record
+
+
 def get_comments(params):
     """List conversation comments on an issue or PR."""
     repo = params["repo"]
@@ -700,55 +762,19 @@ def get_comments(params):
     # The endpoint's native `since` filters on LAST UPDATED, unlike
     # the review-comments tool's created-at filter -- GitHub's
     # semantics, forwarded as UTC.
-    path = f"/repos/{owner}/{name}/issues/{issue_number}/comments"
-    comments = []
-    scanned = 0
-    page_cap = False
-    page = 1
-    while True:
-        query = {"per_page": "100"}
-        if since_dt is not None:
-            query["since"] = since_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if page > 1:
-            query["page"] = str(page)
-        status, body, headers = handler.http("GET", path, query=query)
-        if status < 200 or status >= 300 or not isinstance(body, list):
-            # Fail the whole call rather than return what earlier
-            # pages collected.
-            return _http_error(status, body)
-        for c in body:
-            record = {
-                "id": c.get("id"),
-                "user": (c.get("user") or {}).get("login", ""),
-                "created_at": c.get("created_at"),
-                "updated_at": c.get("updated_at"),
-                "association": c.get("author_association", ""),
-            }
-            record["body"], body_clipped = _clip_text(c.get("body", ""), _MAX_COMMENT_BODY_BYTES)
-            if body_clipped:
-                record["body_clipped"] = True
-            comments.append(record)
-        scanned += len(body)
-        if len(body) < 100:
-            break
-        if page >= _MAX_PAGES:
-            # A full page 10 does not prove the listing continues:
-            # a thread of exactly 1000 records ends on a full page.
-            # Probe one page past the cap before claiming page_cap;
-            # the +1 request is spent only when the cap was reached.
-            # A failed probe keeps today's conservative marker --
-            # the probe is diagnostic, not data.
-            probe_q = dict(query)
-            probe_q["page"] = str(page + 1)
-            p_status, p_body, p_headers = handler.http("GET", path, query=probe_q)
-            if 200 <= p_status < 300 and isinstance(p_body, list):
-                headers = p_headers  # freshest rate-limit measurement
-                scanned += len(p_body)
-                page_cap = len(p_body) > 0
-            else:
-                page_cap = True
-            break
-        page += 1
+    base_query = {}
+    if since_dt is not None:
+        # isoformat, not strftime: strftime truncates to whole
+        # seconds, widening the filter for fractional input;
+        # isoformat keeps microseconds when present and drops
+        # them when not, so echoed values round-trip exactly.
+        base_query["since"] = since_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    try:
+        comments, scanned, page_cap, probe_failed, headers = _walk_ascending(
+            f"/repos/{owner}/{name}/issues/{issue_number}/comments", base_query, _issue_comment_record
+        )
+    except _WalkFailed as failure:
+        return _walk_error(failure)
 
     # The endpoint lists chronologically; keep the newest slice. On
     # a page cap the walk covered only the oldest records, so the
@@ -756,11 +782,15 @@ def get_comments(params):
     # truncated accordingly.
     comments.reverse()
     shown = comments[:max_results]
-    result = {"count": len(shown), "comments": shown}
+    # scanned_count is on every result: the walk's request cost was
+    # paid regardless of how much fits the window.
+    result = {"count": len(shown), "comments": shown, "scanned_count": scanned}
     if page_cap:
         result["truncated"] = True
         result["truncated_cause"] = "page_cap"
-        result["scanned_count"] = scanned
+    elif probe_failed:
+        result["truncated"] = True
+        result["truncated_cause"] = "probe_failed"
     elif len(comments) > max_results:
         # Complete traversal, but more records than the window:
         # distinguishable from "everything returned" -- the same
