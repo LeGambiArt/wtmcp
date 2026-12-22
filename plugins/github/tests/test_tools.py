@@ -2370,6 +2370,22 @@ def _param_reads(func):
     return {key: {"optional": key in optional, "default": optional.get(key)} for key in optional.keys() | required}
 
 
+class TestDocumentedConstants:
+    def test_documented_values_hold(self):
+        # plugin.yaml, context.md, and docstrings state these numbers
+        # as the contract (the 1000-record walk cap, the 1500-byte
+        # body clip, the 1KB hunk clip, the ~350KB fetch budget).
+        # Tests that USE the constants as both fixture and
+        # expectation cannot catch a silent change; these can. Uses
+        # the module-level imports: function-level ones bind
+        # whichever plugin shadowed them under a repo-wide run.
+        assert tools._MAX_PAGES == 10  # the 1000-record cap
+        assert tools._MAX_COMMENT_BODY_BYTES == 1500
+        assert tools._MAX_DIFF_HUNK_BYTES == 1024
+        assert tools._MAX_FETCH_RESULT_BYTES == 350 * 1024
+        assert handler._MAX_RESULT_BYTES == 512 * 1024
+
+
 class TestPluginYamlParity:
     HANDLERS = {
         "github_get_pr_reviews": tools.get_pr_reviews,
