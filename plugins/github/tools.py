@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import re
+from datetime import datetime, timezone
 
 import handler
 
@@ -39,6 +40,41 @@ def _clip_text(text, limit):
 
 
 _MAX_COMMENT_BODY_BYTES = 1500
+_MAX_PAGES = 10
+
+
+def _parse_iso8601(text):
+    """Parse an ISO-8601 timestamp as an aware datetime (UTC when
+    naive); returns None if unparseable.
+
+    Accepts the Z suffix GitHub emits (rewritten to +00:00 so the
+    value parses on any supported Python) and treats naive values
+    as UTC, so comparisons never mix naive and aware datetimes.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    text = text.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _parse_since(value):
+    """Parse the `since` param (ISO-8601; naive means UTC).
+
+    Returns (datetime, None) on success, (None, error dict) on bad
+    input so callers get a validation error, not a handler error.
+    """
+    parsed = _parse_iso8601(value)
+    if parsed is None:
+        return None, {"error": "since must be an ISO-8601 timestamp, e.g. 2026-12-11T08:00:00Z"}
+    return parsed, None
 
 
 def _http_error(status, body):
@@ -465,42 +501,140 @@ def get_pr_review_comments(params):
     pr_number = int(params["pr_number"])
     max_results = min(int(params.get("max_results", 50)), 100)
     include_hunks = bool(params.get("include_hunks", False))
+    since_dt = None
+    if params.get("since") is not None:
+        since_dt, err = _parse_since(params["since"])
+        if err:
+            return err
     _validate_repo(repo)
     owner, name = _split_repo(repo)
 
-    status, body, headers = handler.http(
-        "GET",
-        f"/repos/{owner}/{name}/pulls/{pr_number}/comments",
-        query={
-            "sort": "created",
-            "direction": "desc",
-            "per_page": str(max_results),
-        },
-    )
-    if status < 200 or status >= 300 or not isinstance(body, list):
-        return _http_error(status, body)
+    path = f"/repos/{owner}/{name}/pulls/{pr_number}/comments"
+    # Without `since` one newest page is the contract ("N most
+    # recent"). With `since` the fetch walks newest-first pages
+    # until records stop matching or the page cap trips, then the
+    # matches are sliced to max_results -- filtering before slicing,
+    # never the other way around.
+    per_page = 100 if since_dt is not None else max_results
+    base_query = {
+        "sort": "created",
+        "direction": "desc",
+        "per_page": str(per_page),
+    }
 
     comments = []
-    for c in body[:max_results]:
-        record = {
-            "id": c.get("id"),
-            "user": (c.get("user") or {}).get("login", ""),
-            "path": c.get("path"),
-            "line": c.get("line"),
-            "side": c.get("side"),
-        }
-        if include_hunks:
-            record["diff_hunk"], hunk_clipped = _clip_text(c.get("diff_hunk", ""), _MAX_DIFF_HUNK_BYTES)
-            if hunk_clipped:
-                record["diff_hunk_clipped"] = True
-        record["body"], body_clipped = _clip_text(c.get("body", ""), _MAX_COMMENT_BODY_BYTES)
-        if body_clipped:
-            record["body_clipped"] = True
-        record["created_at"] = c.get("created_at")
-        record["in_reply_to_id"] = c.get("in_reply_to_id")
-        comments.append(record)
+    scanned = 0
+    page_cap = False
+    probe_failed = False
+    skipped = 0
+    page = 1
+    while True:
+        query = dict(base_query)
+        if page > 1:
+            query["page"] = str(page)
+        status, body, headers = handler.http("GET", path, query=query)
+        if status < 200 or status >= 300 or not isinstance(body, list):
+            # Mid-loop failures drop earlier pages by design: a
+            # monitoring caller gets no data rather than silently
+            # partial data.
+            return _http_error(status, body)
 
-    result = {"count": len(comments), "comments": comments}
+        records = []
+        for c in body:
+            record = {
+                "id": c.get("id"),
+                "user": (c.get("user") or {}).get("login", ""),
+                "path": c.get("path"),
+                "line": c.get("line"),
+                "side": c.get("side"),
+            }
+            if include_hunks:
+                record["diff_hunk"], hunk_clipped = _clip_text(c.get("diff_hunk", ""), _MAX_DIFF_HUNK_BYTES)
+                if hunk_clipped:
+                    record["diff_hunk_clipped"] = True
+            record["body"], body_clipped = _clip_text(c.get("body", ""), _MAX_COMMENT_BODY_BYTES)
+            if body_clipped:
+                record["body_clipped"] = True
+            record["created_at"] = c.get("created_at")
+            record["in_reply_to_id"] = c.get("in_reply_to_id")
+            records.append(record)
+        scanned += len(records)
+
+        if since_dt is None:
+            comments = records[:max_results]
+            break
+
+        skipped += sum(1 for r in records if _parse_iso8601(r["created_at"]) is None)
+        page_matches = [r for r in records if (ts := _parse_iso8601(r["created_at"])) is not None and ts >= since_dt]
+        comments.extend(page_matches)
+
+        # Newest-first: a record predating since marks the boundary,
+        # so everything after it is older too.
+        boundary = any((ts := _parse_iso8601(r["created_at"])) is not None and ts < since_dt for r in records)
+        if len(records) < per_page or boundary:
+            break
+        if page >= _MAX_PAGES:
+            # A full page 10 does not prove the walk continues: a
+            # thread of exactly 1000 records ends on a full page.
+            # Probe one page past the cap before claiming page_cap;
+            # the +1 request is spent only when the cap was reached.
+            # A failed probe keeps today's conservative marker --
+            # the probe is diagnostic, not data, and discarding a
+            # complete 1000-record walk over a failed diagnostic
+            # would be worse than the marker it prevents.
+            probe_q = dict(query)
+            probe_q["page"] = str(page + 1)
+            p_status, p_body, p_headers = handler.http("GET", path, query=probe_q)
+            if 200 <= p_status < 300 and isinstance(p_body, list):
+                headers = p_headers  # freshest rate-limit measurement
+                scanned += len(p_body)
+                # page_cap means matches exist past the cap, so the
+                # probe itself is the test: a probe match proves the
+                # walk continues, while a probe of only older records
+                # (or an empty one) proves it ended. A probe that
+                # straddles the boundary still holds matches that were
+                # never collected, so it must count as a cap.
+                page_cap = any(
+                    (ts := _parse_iso8601(r.get("created_at"))) is not None and ts >= since_dt for r in p_body
+                )
+            else:
+                # The probe could not tell us anything: completeness
+                # stays unknown, which is a different fact than "more
+                # data exists" and gets its own cause -- the caller
+                # retries the call instead of narrowing the window.
+                # The failed response still carries the freshest
+                # quota measurement when it has one; a transport
+                # failure carries none, and the walk's last page is
+                # then the freshest measurement the call saw.
+                headers = p_headers or headers
+                probe_failed = True
+            break
+        page += 1
+
+    shown = comments[:max_results]
+    result = {"count": len(shown), "comments": shown}
+    if since_dt is not None:
+        result["scanned_count"] = scanned
+        if skipped:
+            # Records with missing or unparseable timestamps are
+            # excluded by the filter; without a count, a changed
+            # timestamp contract would surface as silently shorter
+            # results.
+            result["skipped_count"] = skipped
+        if page_cap:
+            result["truncated"] = True
+            result["truncated_cause"] = "page_cap"
+        elif probe_failed:
+            # The probe could not establish completeness: unknown is
+            # a different fact than "more data exists" and gets its
+            # own cause -- the caller retries the call instead of
+            # narrowing the window.
+            result["truncated"] = True
+            result["truncated_cause"] = "probe_failed"
+        elif len(comments) > max_results:
+            # Complete traversal, but more matches than the window:
+            # distinguishable from "all matches returned".
+            result["truncated"] = True
     _check_rate_limit(headers, result)
     return result
 
@@ -510,13 +644,24 @@ def get_comments(params):
     repo = params["repo"]
     issue_number = int(params["issue_number"])
     max_results = min(int(params.get("max_results", 50)), 100)
+    since_dt = None
+    if params.get("since") is not None:
+        since_dt, err = _parse_since(params["since"])
+        if err:
+            return err
     _validate_repo(repo)
     owner, name = _split_repo(repo)
 
+    # The endpoint's native `since` filters on LAST UPDATED, unlike
+    # the review-comments tool's created-at filter -- GitHub's
+    # semantics, forwarded as UTC.
+    query = {"per_page": str(max_results)}
+    if since_dt is not None:
+        query["since"] = since_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     status, body, headers = handler.http(
         "GET",
         f"/repos/{owner}/{name}/issues/{issue_number}/comments",
-        query={"per_page": str(max_results)},
+        query=query,
     )
     if status < 200 or status >= 300 or not isinstance(body, list):
         return _http_error(status, body)

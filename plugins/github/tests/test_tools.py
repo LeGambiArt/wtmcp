@@ -5,9 +5,11 @@ import base64
 import inspect
 import json
 import os
+import time
 from unittest.mock import patch
 
 import handler
+import pytest
 import tools
 import yaml
 
@@ -543,6 +545,331 @@ class TestGetPrReviewComments:
             assert len(wire.encode("utf-8")) < 512 * 1024, label
 
 
+# --- github_get_pr_review_comments: since filter ---
+
+
+def _rc(comment_id, created_at):
+    return {
+        "id": comment_id,
+        "user": {"login": "alice"},
+        "path": "src/app.py",
+        "line": 1,
+        "side": "RIGHT",
+        "body": f"comment {comment_id}",
+        "created_at": created_at,
+        "in_reply_to_id": None,
+    }
+
+
+class TestGetPrReviewCommentsSince:
+    def test_filters_before_slicing_to_max_results(self):
+        # 80 records newer than since plus 20 older, newest first, in
+        # ONE 100-record page. The window must be the NEWEST 50 of
+        # the matches. NOTE: this test pins the window + truncated
+        # marker jointly; the filter-vs-slice ORDER on ids is pinned
+        # by test_unsorted_page_keeps_matches_past_raw_cutoff,
+        # whose fixture places matches past the raw cutoff -- under
+        # complete filter removal this test still passes (its
+        # matches form the raw head), the other one does not.
+        matches = [_rc(i, f"2026-03-26T{10 + i // 60}:{i % 60:02d}:00Z") for i in range(80)]
+        older = [_rc(1000 + i, f"2026-03-25T{10 + i // 60}:{i % 60:02d}:00Z") for i in range(20)]
+        page = list(reversed(matches)) + older  # newest first
+        with patch.object(handler, "http", return_value=(200, page, {})) as mock_http:
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert mock_http.call_count == 1
+            assert result["count"] == 50
+            assert result["comments"][0]["id"] == 79  # newest match first
+            assert result["comments"][-1]["id"] == 30
+            assert result["truncated"] is True
+            assert result["scanned_count"] == 100
+            assert "truncated_cause" not in result
+
+    def test_all_matches_returned_when_under_window(self):
+        with _mock_http(200, [_rc(1, "2026-03-26T10:00:00Z"), _rc(2, "2026-03-25T10:00:00Z")]):
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert result["count"] == 1
+            assert result["comments"][0]["id"] == 1
+            assert "truncated" not in result
+
+    def test_page_cap_trips_truncated_marker(self):
+        # Every page full of matches AND the probe page full too:
+        # the walk stops past the cap and says so, not presenting a
+        # mid-walk window as complete.
+        full_page = [_rc(i, "2026-03-26T10:00:00Z") for i in range(100)]
+        pages = [(200, full_page, {})] * (tools._MAX_PAGES + 1)
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "page_cap"
+            assert result["scanned_count"] == 100 * (tools._MAX_PAGES + 1)
+
+    def test_page_cap_probe_finds_true_end(self):
+        # A thread of exactly cap-sized matches ends on a full page:
+        # the probe returning an empty page means the walk actually
+        # completed -- no page_cap marker, only the window overflow.
+        full_page = [_rc(i, "2026-03-26T10:00:00Z") for i in range(100)]
+        pages = [(200, full_page, {})] * tools._MAX_PAGES + [(200, [], {})]
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            assert "truncated_cause" not in result
+            assert result["truncated"] is True  # 1000 matches > window
+            assert result["count"] == 50
+
+    def test_page_cap_probe_failure_reports_probe_failed(self):
+        # The probe could not tell us anything: completeness stays
+        # unknown, which is NOT the same fact as "more data exists" --
+        # the caller retries the call instead of narrowing the window.
+        # The failed response's quota measurement rides along.
+        full_page = [_rc(i, "2026-03-26T10:00:00Z") for i in range(100)]
+        pages = [(200, full_page, {})] * tools._MAX_PAGES + [
+            (403, {"message": "rate limited"}, {"x-ratelimit-remaining": "3"})
+        ]
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "probe_failed"
+            assert result["_rate_limit_remaining"] == 3
+
+    def test_page_cap_probe_transport_failure_keeps_last_quota(self):
+        # A transport failure carries no quota measurement at all;
+        # the walk's last page is then the freshest one the call saw,
+        # so its measurement must survive instead of being replaced
+        # by nothing.
+        full_page = [_rc(i, "2026-03-26T10:00:00Z") for i in range(100)]
+        pages = [(200, full_page, {"x-ratelimit-remaining": "42"})] * tools._MAX_PAGES + [
+            (0, {"error": "request failed"}, {})
+        ]
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "probe_failed"
+            assert result["_rate_limit_remaining"] == 42
+
+    def test_probe_straddling_boundary_counts_as_cap(self):
+        # A probe page holding BOTH matches and pre-since records
+        # proves matches exist past the cap -- and those probe matches
+        # are never collected (the probe is diagnostic, not data).
+        # Treating it as a completed walk would label a result with a
+        # missing match as "everything seen".
+        full_page = [_rc(i, "2026-03-26T10:00:00Z") for i in range(100)]
+        probe = [_rc(900, "2026-03-26T09:00:00Z")] + [_rc(1000 + i, "2026-03-25T10:00:00Z") for i in range(99)]
+        pages = [(200, full_page, {})] * tools._MAX_PAGES + [(200, probe, {})]
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "page_cap"
+            assert all(c["id"] != 900 for c in result["comments"])
+
+    def test_since_walk_probe_of_only_older_records_is_not_a_cap(self):
+        # A non-empty probe page with NO matches proves the walk
+        # completed: the records past the cap all predate since, so
+        # nothing was missed. Only the window overflow remains.
+        full_page = [_rc(i, "2026-03-26T10:00:00Z") for i in range(100)]
+        older_probe = [_rc(1000 + i, "2026-03-20T10:00:00Z") for i in range(100)]
+        pages = [(200, full_page, {})] * tools._MAX_PAGES + [(200, older_probe, {})]
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            assert "truncated_cause" not in result
+            assert result["truncated"] is True  # 1000 matches > window
+
+    def test_since_walk_continuation_and_probe_queries_carry_the_walk(self):
+        # Continuation pages and the cap probe must carry the same
+        # walk context as page 1: sort/direction (the boundary stop
+        # assumes newest-first pages), per_page, and the page number
+        # PAST the cap -- a probe that refetched page 1 would always
+        # see matches and always claim page_cap.
+        full_page = [_rc(i, "2026-03-26T10:00:00Z") for i in range(100)]
+        pages = [(200, full_page, {})] * (tools._MAX_PAGES + 1)
+        with patch.object(handler, "http", side_effect=pages) as mock_http:
+            tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"})
+            assert mock_http.call_count == tools._MAX_PAGES + 1
+            for call in mock_http.call_args_list:
+                query = call[1].get("query") or call[0][2]
+                assert query["sort"] == "created"
+                assert query["direction"] == "desc"
+                assert query["per_page"] == "100"
+            page_two = mock_http.call_args_list[1][1].get("query") or mock_http.call_args_list[1][0][2]
+            assert page_two["page"] == "2"
+            probe = mock_http.call_args_list[-1][1].get("query") or mock_http.call_args_list[-1][0][2]
+            assert probe["page"] == str(tools._MAX_PAGES + 1)
+
+    def test_since_walk_probe_refreshes_rate_limit(self):
+        # The probe response is the freshest quota measurement the
+        # walk saw; its headers must survive into the result.
+        full_page = [_rc(i, "2026-03-26T10:00:00Z") for i in range(100)]
+        pages = [(200, full_page, {})] * tools._MAX_PAGES + [(200, full_page[:1], {"x-ratelimit-remaining": "42"})]
+        with patch.object(handler, "http", side_effect=pages):
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert result["_rate_limit_remaining"] == 42
+
+    def test_mid_loop_failure_fails_whole_call(self):
+        page_ok = [_rc(i, "2026-03-26T10:00:00Z") for i in range(100)]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[
+                (200, page_ok, {}),
+                (0, {"error": {"code": "rate_limited", "message": "domain api.github.com rate limited"}}, {}),
+            ],
+        ):
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            # Fail-whole: page 1 is discarded, no silent partial data.
+            # Shape asserts only -- the exact error text rides the
+            # proxy error envelope (a separate, pre-existing seam).
+            assert "error" in result
+            assert "comments" not in result
+
+    def test_since_boundary_stops_pagination_early(self):
+        # Newest-first pages turn older inside page 2: no third call.
+        page1 = [_rc(i, f"2026-03-26T11:{i:02d}:00Z") for i in range(100)]
+        page2 = [_rc(100 + i, f"2026-03-26T10:{i:02d}:00Z") for i in range(99)] + [_rc(999, "2026-03-20T10:00:00Z")]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page1, {}), (200, page2, {})],
+        ) as mock_http:
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert mock_http.call_count == 2
+            assert result["count"] == 50
+            assert result["truncated"] is True
+            assert "truncated_cause" not in result
+
+    def test_no_since_single_page(self):
+        with _mock_http(200, REVIEW_COMMENTS) as mock_http:
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            assert mock_http.call_count == 1
+            assert "scanned_count" not in result
+            query = mock_http.call_args[1].get("query") or mock_http.call_args[0][2]
+            assert query["per_page"] == "50"
+
+    def test_naive_since_treated_as_utc(self):
+        with _mock_http(200, [_rc(1, "2026-03-26T08:00:00Z"), _rc(2, "2026-03-26T07:00:00Z")]):
+            # Date-only since means 2026-03-26T00:00:00+00:00.
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42, "since": "2026-03-26"})
+            assert result["count"] == 2
+
+    def test_z_suffix_since_parses(self):
+        # Echoing a created_at from a previous result back as since
+        # must work on any supported Python. The boundary itself
+        # counts as a match (inclusive).
+        with _mock_http(200, [_rc(1, "2026-03-26T10:00:00Z")]):
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T10:00:00Z"}
+            )
+            assert result["count"] == 1
+
+    def test_malformed_since_is_validation_error(self):
+        result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42, "since": "not-a-timestamp"})
+        assert "error" in result
+        assert "ISO-8601" in result["error"]
+
+    def test_unsorted_page_keeps_matches_past_raw_cutoff(self):
+        # Matches form a prefix of a properly sorted (newest-first)
+        # stream, so filter-then-slice and slice-then-filter coincide
+        # there -- but the endpoint can serve unsorted pages with
+        # respect to expectations (GitHub silently ignores direction
+        # without sort). A page whose raw head predates since must
+        # not lose matches sitting past the max_results cutoff in
+        # RAW order: filtering must happen before slicing.
+        older = [_rc(i, "2026-03-25T10:00:00Z") for i in range(50)]
+        matches = [_rc(100 + i, "2026-03-26T10:00:00Z") for i in range(50)]
+        page = older + matches  # matches start at raw position 50
+        with patch.object(handler, "http", return_value=(200, page, {})):
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert result["count"] == 50
+            assert [c["id"] for c in result["comments"]] == list(range(100, 150))
+
+    def test_naive_record_timestamps_normalized_to_utc(self):
+        # Records are machine-generated by GitHub and always Z-backed,
+        # but a naive record timestamp must not crash the comparison
+        # (TypeError) -- it is parsed with the same UTC semantics as
+        # `since` itself.
+        with patch.object(
+            handler,
+            "http",
+            return_value=(200, [_rc(1, "2026-03-26T10:00:00"), _rc(2, "2026-03-26T08:00:00Z")], {}),
+        ):
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T09:00:00+00:00"}
+            )
+            assert result["count"] == 1
+            assert result["comments"][0]["id"] == 1
+
+    def test_unparseable_timestamps_are_counted(self):
+        # An unparseable record timestamp is excluded by the since
+        # filter (and never looks like a walk boundary); the count
+        # keeps the exclusion visible -- a changed timestamp contract
+        # must surface as skipped_count, not silently shorter results.
+        with patch.object(
+            handler,
+            "http",
+            return_value=(200, [_rc(1, "2026-03-26T10:00:00Z"), {**_rc(2, None), "created_at": None}], {}),
+        ):
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert result["count"] == 1
+            assert result["comments"][0]["id"] == 1
+            assert result["skipped_count"] == 1
+
+    def test_naive_since_is_utc_on_pinned_local_tz(self):
+        # Naive since means 12:00Z, so the 16:00Z record matches. A
+        # local-timezone attachment would make it 17:00Z on an EST
+        # host and drop the record -- so pin the host zone for the
+        # test (POSIX tzset; restored by hand, monkeypatch only
+        # restores the env var).
+        old = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "EST5"  # fixed UTC-5, no DST
+            time.tzset()
+            with patch.object(
+                handler,
+                "http",
+                return_value=(200, [_rc(1, "2026-03-26T16:00:00Z"), _rc(2, "2026-03-26T10:00:00Z")], {}),
+            ):
+                result = tools.get_pr_review_comments(
+                    {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T12:00:00"}
+                )
+                assert result["count"] == 1
+                assert result["comments"][0]["id"] == 1
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+
+
 # --- github_get_comments ---
 
 
@@ -562,6 +889,41 @@ class TestGetComments:
             result = tools.get_comments({"repo": "org/repo", "issue_number": 10})
             assert result["count"] == 1
             assert result["comments"][0]["user"] == "alice"
+
+    def test_since_forwarded_as_utc(self):
+        with _mock_http(200, []) as mock_http:
+            result = tools.get_comments({"repo": "org/repo", "issue_number": 10, "since": "2026-03-26T10:00:00Z"})
+            assert result["count"] == 0
+            query = mock_http.call_args[1].get("query") or mock_http.call_args[0][2]
+            assert query["since"] == "2026-03-26T10:00:00Z"
+
+    def test_naive_since_normalized_to_z(self):
+        with _mock_http(200, []) as mock_http:
+            tools.get_comments({"repo": "org/repo", "issue_number": 10, "since": "2026-03-26T12:00:00"})
+            query = mock_http.call_args[1].get("query") or mock_http.call_args[0][2]
+            assert query["since"] == "2026-03-26T12:00:00Z"
+
+    @pytest.mark.parametrize(
+        "since,expected",
+        [
+            ("2026-12-11T10:00:00+02:00", "2026-12-11T08:00:00Z"),
+            ("2026-12-11T10:00:00-05:00", "2026-12-11T15:00:00Z"),
+        ],
+    )
+    def test_aware_since_forwards_utc_instant(self, since, expected):
+        # The forwarded value must be the UTC INSTANT, not the
+        # caller's wall clock relabeled with a Z. Naive-input tests
+        # cannot discriminate this: only a non-zero offset can.
+        with patch.object(handler, "http", return_value=(200, [], {})) as mock_http:
+            result = tools.get_comments({"repo": "org/repo", "issue_number": 10, "since": since})
+            assert result["count"] == 0
+            query = mock_http.call_args[1].get("query") or mock_http.call_args[0][2]
+            assert query["since"] == expected
+
+    def test_malformed_since_is_validation_error(self):
+        result = tools.get_comments({"repo": "org/repo", "issue_number": 10, "since": "yesterday"})
+        assert "error" in result
+        assert "ISO-8601" in result["error"]
 
 
 # --- github_get_pr_commits ---
@@ -936,4 +1298,13 @@ class TestPluginYamlParity:
                 if info["optional"] and info["default"] is not None:
                     assert declared[param].get("default") == info["default"], (
                         f"{tool_name}.{param} declared default does not match handler"
+                    )
+                elif info["optional"] and info["default"] is None:
+                    # The core never applies plugin.yaml defaults --
+                    # it validates against the schema only -- so a
+                    # declared default with no handler fallback is
+                    # dead configuration that lies to the caller.
+                    assert "default" not in declared[param], (
+                        f"{tool_name}.{param} declares a default but the handler "
+                        "supplies no fallback; the core never applies yaml defaults"
                     )
