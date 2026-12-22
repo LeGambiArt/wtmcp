@@ -81,15 +81,18 @@ class _WalkFailed(Exception):
     """Mid-walk HTTP failure; the whole call fails rather than
     return a silently partial result.
 
-    Carries the failing response's (status, body, headers) so the
-    caller can build an error result from them.
+    Carries the failing response's (status, body, headers) and the
+    records the walk already scanned, so the caller can build an
+    error result that reports the spend -- the walk paid for those
+    requests whether the thread resolved or not.
     """
 
-    def __init__(self, status, body, headers):
+    def __init__(self, status, body, headers, scanned=0):
         super().__init__(f"HTTP {status}")
         self.status = status
         self.body = body
         self.headers = headers
+        self.scanned = scanned
 
 
 def _walk_ascending(path, base_query, record_fn):
@@ -119,7 +122,7 @@ def _walk_ascending(path, base_query, record_fn):
             query["page"] = str(page)
         status, body, headers = handler.http("GET", path, query=query)
         if status < 200 or status >= 300 or not isinstance(body, list):
-            raise _WalkFailed(status, body, headers)
+            raise _WalkFailed(status, body, headers, scanned)
         records.extend(record_fn(r) for r in body)
         scanned += len(body)
         if len(body) < 100:
@@ -144,8 +147,19 @@ def _walk_ascending(path, base_query, record_fn):
 
 
 def _walk_error(failure):
-    """Error result for a failed walk."""
-    return _http_error(failure.status, failure.body)
+    """Error result for a failed walk.
+
+    The failing response still carries quota information, and the
+    failure path is where quota matters most: a walk that dies on
+    page 10 has already spent the budget of pages 1-9, and a caller
+    that retries on the error would spend it again. Keep the
+    rate-limit signal and the scanned count so the retrier sees
+    both the budget and the spend.
+    """
+    result = _http_error(failure.status, failure.body)
+    result["scanned_count"] = failure.scanned
+    _check_rate_limit(failure.headers, result)
+    return result
 
 
 def _http_error(status, body):
@@ -629,8 +643,13 @@ def get_pr_review_comments(params):
         if status < 200 or status >= 300 or not isinstance(body, list):
             # Mid-loop failures drop earlier pages by design: a
             # monitoring caller gets no data rather than silently
-            # partial data.
-            return _http_error(status, body)
+            # partial data. The quota signal and the scanned count
+            # ride along so a caller retrying the call knows what
+            # the failed walk already spent.
+            result = _http_error(status, body)
+            result["scanned_count"] = scanned
+            _check_rate_limit(headers, result)
+            return result
 
         records = []
         for c in body:

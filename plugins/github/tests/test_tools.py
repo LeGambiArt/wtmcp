@@ -549,7 +549,37 @@ class TestGetPrReviews:
             ],
         ):
             result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
-            assert result == {"error": "HTTP 429: rate limited"}
+            # Fail-whole, and the spend is reported: page 1 was
+            # scanned before page 2 died.
+            assert result["error"] == "HTTP 429: rate limited"
+            assert result["scanned_count"] == 100
+
+    def test_mid_loop_failure_keeps_rate_limit_info(self):
+        # The walk spent page 1's request before dying on page 2; a
+        # caller that retries would spend it again. The failing
+        # response's quota signal must survive into the error result
+        # so the retrier can see the budget.
+        full_page = [
+            {
+                "id": i,
+                "user": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "",
+                "submitted_at": "2026-03-25T10:00:00Z",
+            }
+            for i in range(100)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[
+                (200, full_page, {}),
+                (403, {"message": "rate limited"}, {"x-ratelimit-remaining": "42"}),
+            ],
+        ):
+            result = tools.get_pr_reviews({"repo": "org/repo", "pr_number": 42})
+            assert result["error"] == "HTTP 403: rate limited"
+            assert result["_rate_limit_remaining"] == 42
 
     def test_error_status(self):
         with _mock_http(404, {"message": "Not Found"}):
@@ -1045,6 +1075,25 @@ class TestGetPrReviewCommentsSince:
             # proxy error envelope (a separate, pre-existing seam).
             assert "error" in result
             assert "comments" not in result
+
+    def test_mid_loop_failure_keeps_rate_limit_info(self):
+        # Same contract as the other walks: the failing page's quota
+        # signal survives into the error result, so a retrying
+        # caller sees what the failed walk already spent.
+        page_ok = [_rc(i, "2026-03-26T10:00:00Z") for i in range(100)]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[
+                (200, page_ok, {}),
+                (403, {"message": "rate limited"}, {"x-ratelimit-remaining": "42"}),
+            ],
+        ):
+            result = tools.get_pr_review_comments(
+                {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
+            )
+            assert "error" in result
+            assert result["_rate_limit_remaining"] == 42
 
     def test_since_boundary_stops_pagination_early(self):
         # Newest-first pages turn older inside page 2: no third call.
