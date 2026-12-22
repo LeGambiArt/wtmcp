@@ -3,6 +3,7 @@
 import ast
 import base64
 import inspect
+import json
 import os
 from unittest.mock import patch
 
@@ -448,6 +449,98 @@ class TestGetPrReviewComments:
             result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42, "include_hunks": True})
             assert result["comments"][0]["diff_hunk"] == "@@ -1,2 +1,3 @@\nctx"
             assert "diff_hunk_clipped" not in result["comments"][0]
+
+    def test_bodies_clipped_by_bytes(self):
+        # Bodies clip in UTF-8 BYTES (the unit the server guard
+        # measures), with the marker reporting the ORIGINAL size in
+        # the same unit.
+        comments = [
+            {
+                "id": 1,
+                "user": {"login": "alice"},
+                "path": "src/app.py",
+                "line": 1,
+                "side": "RIGHT",
+                "body": "x" * 2500,
+                "created_at": "2026-03-25T10:00:00Z",
+                "in_reply_to_id": None,
+            },
+        ]
+        with _mock_http(200, comments):
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            body = result["comments"][0]["body"]
+            assert body.startswith("x" * tools._MAX_COMMENT_BODY_BYTES)
+            assert body.endswith(" [... 2500 bytes total, clipped]")
+            assert result["comments"][0]["body_clipped"] is True
+
+    def test_clip_boundary_drops_partial_multibyte_char(self):
+        # A clip landing mid-3-byte-char drops the partial char: the
+        # clipped TEXT (before the marker) re-encodes to at most the
+        # byte limit; the ~35-byte marker rides outside it.
+        clip_point = tools._MAX_COMMENT_BODY_BYTES // 3 * 3 + 1  # cut inside a char
+        text = "\u3042" * (clip_point // 3 + 1)
+        clipped, was_clipped = tools._clip_text(text, tools._MAX_COMMENT_BODY_BYTES)
+        assert was_clipped is True
+        prefix = clipped[: clipped.rindex(" [...")]
+        assert len(prefix.encode("utf-8")) <= tools._MAX_COMMENT_BODY_BYTES
+        assert len(text.encode("utf-8")) > tools._MAX_COMMENT_BODY_BYTES
+
+    def test_under_limit_text_not_flagged(self):
+        text, was_clipped = tools._clip_text("short body", tools._MAX_COMMENT_BODY_BYTES)
+        assert text == "short body"
+        assert was_clipped is False
+
+    def test_null_body_becomes_empty_string(self):
+        comments = [
+            {
+                "id": 1,
+                "user": {"login": "alice"},
+                "path": "src/app.py",
+                "line": 1,
+                "side": "RIGHT",
+                "body": None,
+                "created_at": "2026-03-25T10:00:00Z",
+                "in_reply_to_id": None,
+            },
+        ]
+        with _mock_http(200, comments):
+            result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42})
+            assert result["comments"][0]["body"] == ""
+            assert "body_clipped" not in result["comments"][0]
+
+    def test_bodies_bounded_under_output_guard(self):
+        # Bound oracle, content-class sweep: 100 records whose bodies
+        # are the WORST case per UTF-8 width (2-byte, 3-byte CJK,
+        # 4-byte astral; each clipped at the byte limit) must stay
+        # under the server's 512KB output guard. The guard truncates
+        # the SERIALIZED text, and the handler's format=json wire is
+        # the compact ensure_ascii form -- the largest measured
+        # serialization -- so that exact form is what the oracle
+        # asserts.
+        fills = {
+            "two_byte": "\u00e9",
+            "cjk": "\u3042",
+            "astral": "\U0001f600",
+        }
+        for label, unit in fills.items():
+            body = unit * (65000 // len(unit.encode("utf-8")))
+            comments = [
+                {
+                    "id": i,
+                    "user": {"login": "alice"},
+                    "path": "src/app.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": body,
+                    "created_at": "2026-03-25T10:00:00Z",
+                    "in_reply_to_id": None,
+                }
+                for i in range(100)
+            ]
+            with _mock_http(200, comments):
+                result = tools.get_pr_review_comments({"repo": "org/repo", "pr_number": 42, "max_results": 100})
+            wire = json.dumps(result, separators=(",", ":"), ensure_ascii=True)
+            assert len(wire.encode("utf-8")) < 512 * 1024, label
 
 
 # --- github_get_comments ---

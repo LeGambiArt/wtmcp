@@ -38,6 +38,9 @@ def _clip_text(text, limit):
     return clipped + f" [... {total} bytes total, clipped]", True
 
 
+_MAX_COMMENT_BODY_BYTES = 1500
+
+
 def _http_error(status, body):
     """Format an HTTP error response."""
     msg = f"HTTP {status}"
@@ -438,16 +441,18 @@ def get_pr_reviews(params):
     if status < 200 or status >= 300 or not isinstance(body, list):
         return _http_error(status, body)
 
-    reviews = [
-        {
+    reviews = []
+    for r in body:
+        record = {
             "id": r.get("id"),
             "user": (r.get("user") or {}).get("login", ""),
             "state": r.get("state"),
-            "body": r.get("body", ""),
             "submitted_at": r.get("submitted_at"),
         }
-        for r in body
-    ]
+        record["body"], body_clipped = _clip_text(r.get("body", ""), _MAX_COMMENT_BODY_BYTES)
+        if body_clipped:
+            record["body_clipped"] = True
+        reviews.append(record)
 
     result = {"count": len(reviews), "reviews": reviews}
     _check_rate_limit(headers, result)
@@ -488,7 +493,9 @@ def get_pr_review_comments(params):
             record["diff_hunk"], hunk_clipped = _clip_text(c.get("diff_hunk", ""), _MAX_DIFF_HUNK_BYTES)
             if hunk_clipped:
                 record["diff_hunk_clipped"] = True
-        record["body"] = c.get("body", "")
+        record["body"], body_clipped = _clip_text(c.get("body", ""), _MAX_COMMENT_BODY_BYTES)
+        if body_clipped:
+            record["body_clipped"] = True
         record["created_at"] = c.get("created_at")
         record["in_reply_to_id"] = c.get("in_reply_to_id")
         comments.append(record)
@@ -514,17 +521,19 @@ def get_comments(params):
     if status < 200 or status >= 300 or not isinstance(body, list):
         return _http_error(status, body)
 
-    comments = [
-        {
+    comments = []
+    for c in body[:max_results]:
+        record = {
             "id": c.get("id"),
             "user": (c.get("user") or {}).get("login", ""),
-            "body": c.get("body", ""),
             "created_at": c.get("created_at"),
             "updated_at": c.get("updated_at"),
             "association": c.get("author_association", ""),
         }
-        for c in body[:max_results]
-    ]
+        record["body"], body_clipped = _clip_text(c.get("body", ""), _MAX_COMMENT_BODY_BYTES)
+        if body_clipped:
+            record["body_clipped"] = True
+        comments.append(record)
 
     result = {"count": len(comments), "comments": comments}
     _check_rate_limit(headers, result)
