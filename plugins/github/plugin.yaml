@@ -179,16 +179,18 @@ tools:
     description: >
       List the most recent reviews on a pull request, newest first.
       Shows reviewer, state (APPROVED, CHANGES_REQUESTED, COMMENTED,
-      DISMISSED), body, and submission date. Reviews older than the
-      newest max_results records are not returned. When the walk
-      reaches its 1000-record cap it probes one page past it:
-      truncated with truncated_cause "page_cap" (and scanned_count,
-      records seen) means records exist past the cap -- only the
-      OLDEST 1000 records were scanned and the thread's NEWEST
-      reviews are NOT included; a thread ending exactly at the cap
-      completed, and carries truncated with no cause. Without a
-      cause, truncated only means more reviews exist than the
-      window.
+      DISMISSED), body (bodies longer than 1500 bytes are clipped,
+      marked inline), and submission date. Reviews older than the
+      newest max_results records are not returned. The walk covers
+      the whole thread, so cost grows with total review count. When
+      the walk reaches its 1000-record cap it probes one page past
+      it: truncated with truncated_cause "page_cap" (and
+      scanned_count, records seen) means records exist past the cap
+      -- only the OLDEST 1000 records were scanned and the thread's
+      NEWEST reviews are NOT included; a thread ending exactly at
+      the cap completed, and carries truncated with no cause.
+      Without a cause, truncated only means more reviews exist than
+      the window.
     params:
       repo:
         type: string
@@ -206,17 +208,21 @@ tools:
     access: read
     description: >
       List inline code review comments on a pull request, newest
-      first. Shows the file path, line number, commenter, and body.
+      first. Shows the file path, line number, commenter, and body
+      (bodies longer than 1500 bytes are clipped, marked inline).
       Diff hunk context is included only when include_hunks is set,
-      which may produce large output. With a since filter, the
-      result carries scanned_count; truncated with cause
-      "page_cap" means matches exist past the walked cap, and
-      with cause "probe_failed" that the completeness probe
-      request itself failed -- completeness unknown, retry the
-      call. Records whose timestamp is missing or unparseable are
-      excluded by the filter and counted in skipped_count. These
-      are comments attached to specific lines of code, not
-      general conversation comments.
+      which may produce large output. With since, the result
+      carries scanned_count; truncated (no cause) means more
+      comments match than the window; truncated with cause
+      "page_cap" means matches exist past the walked cap (on the
+      newest-first walk, comments older than it were not
+      collected -- narrow with a newer since); with cause
+      "probe_failed" the completeness probe request itself failed
+      -- completeness unknown, retry the call. Records whose
+      timestamp is missing or unparseable are excluded by the
+      filter and counted in skipped_count. These are comments
+      attached to specific lines of code, not general
+      conversation comments.
     params:
       repo:
         type: string
@@ -242,15 +248,17 @@ tools:
     description: >
       List the most recent conversation comments on an issue or pull
       request (not inline review comments), newest first. Shows
-      commenter, body, and date. Comments older than the newest
-      max_results records are not returned. With a since filter or
-      on very long threads, truncated (no cause) means more comments
-      matched the request than the window; truncated with cause
-      "page_cap" means records exist past the walk's 1000-record cap
-      -- only the OLDEST 1000 records were scanned and the thread's
-      NEWEST comments are NOT included (a thread ending exactly at
-      the cap completed and carries no cause); narrow long
-      threads with the since filter.
+      commenter, body (bodies longer than 1500 bytes are clipped,
+      marked inline), and date. The walk covers the whole thread, so
+      cost grows with total comment count. Comments older than the
+      newest max_results records are not returned. With a since
+      filter or on very long threads, truncated (no cause) means
+      more comments matched the request than the window; truncated
+      with cause "page_cap" means records exist past the walk's
+      1000-record cap -- only the OLDEST 1000 records were scanned
+      and the thread's NEWEST comments are NOT included (a thread
+      ending exactly at the cap completed and carries no cause);
+      narrow long threads with the since filter.
     params:
       repo:
         type: string
