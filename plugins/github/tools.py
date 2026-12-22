@@ -102,6 +102,25 @@ class _WalkFailed(Exception):
         self.scanned = scanned
 
 
+def _probe_page(path, base_query, page, headers):
+    """Fetch the diagnostic page past a walk's stopping point.
+
+    The probe is spent only when a walk reaches its cap or its
+    window page comes back full; its records are diagnostic, not
+    data. A failed probe proves nothing -- completeness stays the
+    caller's unknown -- but its response still carries the freshest
+    quota measurement the call saw, so the headers come back either
+    way: a transport failure carries no measurement, and headers,
+    the walk's own last one, is then the freshest the call saw.
+    Returns (ok, body, headers).
+    """
+    query = dict(base_query)
+    query["page"] = str(page)
+    status, body, probe_headers = handler.http("GET", path, query=query)
+    ok = 200 <= status < 300 and isinstance(body, list)
+    return ok, body, probe_headers or headers
+
+
 def _walk_ascending(path, base_query, record_fn):
     """Walk a chronologically-ascending listing to its end.
 
@@ -135,22 +154,34 @@ def _walk_ascending(path, base_query, record_fn):
         if len(body) < 100:
             break
         if page >= _MAX_PAGES:
-            probe_q = dict(query)
-            probe_q["page"] = str(page + 1)
-            p_status, p_body, p_headers = handler.http("GET", path, query=probe_q)
-            if 200 <= p_status < 300 and isinstance(p_body, list):
-                headers = p_headers  # freshest rate-limit measurement
+            # A full page 10 does not prove the listing continues: a
+            # thread of exactly 1000 records ends on a full page.
+            ok, p_body, headers = _probe_page(path, query, page + 1, headers)
+            if ok:
                 scanned += len(p_body)
                 page_cap = len(p_body) > 0
             else:
-                # A transport failure carries no measurement; the
-                # walk's last page is then the freshest one the call
-                # saw, so keep it.
-                headers = p_headers or headers
                 probe_failed = True
             break
         page += 1
     return records, scanned, page_cap, probe_failed, headers
+
+
+def _apply_walk_markers(result, page_cap, probe_failed):
+    """Set the walk-level truncation markers on a result.
+
+    Cause precedence: page_cap (records beyond the walked window
+    are missing) over probe_failed (completeness unknown -- the
+    caller retries the call). Window- and budget-level causes are
+    the caller's, and fill in only when no walk-level cause
+    applies.
+    """
+    if page_cap:
+        result["truncated"] = True
+        result["truncated_cause"] = "page_cap"
+    elif probe_failed:
+        result["truncated"] = True
+        result["truncated_cause"] = "probe_failed"
 
 
 def _walk_error(failure):
@@ -204,6 +235,24 @@ def _clip_body_to_wire(body, wire_limit):
     return body[:lo] + f" [... {total} bytes total, clipped]", True
 
 
+def _fit_single_record(record, budget):
+    """Fit one over-budget record by clipping its body.
+
+    The headroom is the record's own non-body wire size, MEASURED
+    rather than a fixed allowance -- hunks or a long path ride
+    outside a fixed one and would push the record past the budget.
+    The clip bounds the JSON-escaped form because the budget is
+    measured in wire bytes. Returns (fitted_record, clipped).
+    """
+    record = dict(record)
+    body = record.get("body") or ""
+    rest = _wire_bytes(record) - _wire_bytes(body)
+    record["body"], clipped = _clip_body_to_wire(body, max(0, budget - rest - 64))
+    if clipped:
+        record["body_clipped"] = True
+    return record, clipped
+
+
 def _budget_slice(records, budget, keep_first=True):
     """Newest-first slice of records under a serialized-byte budget.
 
@@ -241,37 +290,30 @@ def _budget_slice(records, budget, keep_first=True):
             dropped = len(records)
             break
         if index == 0 and size > budget:
-            # Room for the clip marker and the record's own fields,
-            # MEASURED rather than a fixed allowance -- hunks or a
-            # long path ride outside a fixed one and pushed records
-            # past the budget. The clip bounds the escaped form
-            # because the budget is measured in wire bytes.
-            record = dict(record)
-            body = record.get("body") or ""
-            rest = _wire_bytes(record) - _wire_bytes(body)
-            record["body"], clipped = _clip_body_to_wire(body, max(0, budget - rest - 64))
-            if clipped:
-                record["body_clipped"] = True
+            # The one record a caller cannot retry around is never
+            # dropped -- clipped to fit and flagged, so there is
+            # always an answer.
+            record, _clipped = _fit_single_record(record, budget)
             shown.append(record)
         dropped = len(records) - len(shown)
         break
     return shown, dropped
 
 
-def _fetch_result(key, records, scanned, page_cap, headers, max_results, dropped):
-    """Assemble a fetch-tool result: window, then truncation flags.
+def _fetch_result(key, records, scanned, page_cap, probe_failed, headers, max_results, dropped):
+    """Assemble a walked-and-budgeted listing result.
 
     records must already be newest-first and budget-sliced. Cause
     precedence: page_cap (records beyond the walked window are
-    missing) over byte_budget (records were dropped for size),
-    which fills in only when no walk-level cause applies.
+    missing) over probe_failed (completeness unknown -- the caller
+    retries the call) over byte_budget (records were dropped for
+    size, reported with dropped_count), which fills in only when no
+    walk-level cause applies.
     """
     shown = records[:max_results]
     result = {"count": len(shown), key: shown, "scanned_count": scanned}
-    if page_cap:
-        result["truncated"] = True
-        result["truncated_cause"] = "page_cap"
-    elif len(records) > max_results:
+    _apply_walk_markers(result, page_cap, probe_failed)
+    if "truncated_cause" not in result and len(records) > max_results:
         result["truncated"] = True
     if dropped:
         result["dropped_count"] = dropped
@@ -802,18 +844,11 @@ def get_pr_review_comments(params):
                 # proves nothing: completeness stays unknown, which
                 # gets its own cause, and the failed response's
                 # quota measurement rides along.
-                probe_q = dict(query)
-                probe_q["page"] = "2"
-                p_status, p_body, p_headers = handler.http("GET", path, query=probe_q)
-                if 200 <= p_status < 300 and isinstance(p_body, list):
-                    headers = p_headers  # freshest rate-limit measurement
+                ok, p_body, headers = _probe_page(path, query, 2, headers)
+                if ok:
                     scanned += len(p_body)
                     overflow = bool(p_body)
                 else:
-                    # A transport failure carries no measurement;
-                    # the window page is then the freshest one the
-                    # call saw, so keep it.
-                    headers = p_headers or headers
                     probe_failed = True
             break
 
@@ -835,11 +870,8 @@ def get_pr_review_comments(params):
             # the probe is diagnostic, not data, and discarding a
             # complete 1000-record walk over a failed diagnostic
             # would be worse than the marker it prevents.
-            probe_q = dict(query)
-            probe_q["page"] = str(page + 1)
-            p_status, p_body, p_headers = handler.http("GET", path, query=probe_q)
-            if 200 <= p_status < 300 and isinstance(p_body, list):
-                headers = p_headers  # freshest rate-limit measurement
+            ok, p_body, headers = _probe_page(path, query, page + 1, headers)
+            if ok:
                 scanned += len(p_body)
                 # page_cap means matches exist past the cap, so the
                 # probe itself is the test: a probe match proves the
@@ -855,11 +887,6 @@ def get_pr_review_comments(params):
                 # stays unknown, which is a different fact than "more
                 # data exists" and gets its own cause -- the caller
                 # retries the call instead of narrowing the window.
-                # The failed response still carries the freshest
-                # quota measurement when it has one; a transport
-                # failure carries none, and the walk's last page is
-                # then the freshest measurement the call saw.
-                headers = p_headers or headers
                 probe_failed = True
             break
         page += 1
@@ -874,17 +901,8 @@ def get_pr_review_comments(params):
         # timestamp contract would surface as silently shorter
         # results.
         result["skipped_count"] = skipped
-    if page_cap:
-        result["truncated"] = True
-        result["truncated_cause"] = "page_cap"
-    elif probe_failed:
-        # The probe could not establish completeness: unknown is a
-        # different fact than "more data exists" and gets its own
-        # cause -- the caller retries the call instead of narrowing
-        # the window.
-        result["truncated"] = True
-        result["truncated_cause"] = "probe_failed"
-    elif len(comments) > max_results or overflow:
+    _apply_walk_markers(result, page_cap, probe_failed)
+    if "truncated_cause" not in result and (len(comments) > max_results or overflow):
         # More records than the window: with since the walk saw
         # everything and the overflow is exact; without it the
         # probe proved records older than the window exist.
@@ -925,28 +943,11 @@ def _inline_comment_record(include_hunks):
 def _walk_result(records, scanned, page_cap, probe_failed, headers, max_results, key):
     """Newest-first window over a fully walked chronological listing.
 
-    scanned_count (records the walk saw, probes included) is always
-    present: the walk's request cost was paid regardless of how much
-    fits the window, and a monitoring caller wants that number on
-    every result, not only the flagged ones.
+    Walked listings arrive oldest-first; _fetch_result expects
+    newest-first and no budget drops, so reverse here and delegate.
     """
     records.reverse()
-    shown = records[:max_results]
-    result = {"count": len(shown), key: shown, "scanned_count": scanned}
-    if page_cap:
-        result["truncated"] = True
-        result["truncated_cause"] = "page_cap"
-    elif probe_failed:
-        # The probe could not establish completeness: unknown is a
-        # different fact than "more data exists" and gets its own
-        # cause -- the caller retries the call instead of narrowing
-        # the window.
-        result["truncated"] = True
-        result["truncated_cause"] = "probe_failed"
-    elif len(records) > max_results:
-        result["truncated"] = True
-    _check_rate_limit(headers, result)
-    return result
+    return _fetch_result(key, records, scanned, page_cap, probe_failed, headers, max_results, 0)
 
 
 def get_review(params):
@@ -1003,7 +1004,7 @@ def get_review_details(params):
     # even when the full listing is oversized.
     windowed = comments[:max_results]
     budgeted, dropped = _budget_slice(windowed, _MAX_FETCH_RESULT_BYTES)
-    result = _fetch_result("comments", budgeted, scanned, page_cap, headers, max_results, dropped)
+    result = _fetch_result("comments", budgeted, scanned, page_cap, probe_failed, headers, max_results, dropped)
     if len(comments) > max_results and "truncated" not in result:
         result["truncated"] = True
     return result
@@ -1051,33 +1052,20 @@ def get_comment_thread(params):
                 )
             }
             result["scanned_count"] = scanned
-            if page_cap:
-                result["truncated"] = True
-                result["truncated_cause"] = "page_cap"
-            elif probe_failed:
-                # The probe could not establish completeness: the
-                # parent may exist past what was scanned. Unknown is
-                # a different fact than "more data exists" -- the
-                # caller retries the call.
-                result["truncated"] = True
-                result["truncated_cause"] = "probe_failed"
+            # The walk-level markers bound the absence claim: a
+            # capped or unprobed walk has not seen the whole
+            # listing, and the parent may exist past it.
+            _apply_walk_markers(result, page_cap, probe_failed)
             _check_rate_limit(headers, result)
             return result
         comment = parent
     if comment is None:
         result = {"error": f"comment {comment_id} not found on this pull request"}
         result["scanned_count"] = scanned
-        if page_cap:
-            # The walk covered only part of the listing; the comment
-            # may exist past what was scanned.
-            result["truncated"] = True
-            result["truncated_cause"] = "page_cap"
-        elif probe_failed:
-            # Same unknown on the probe's side: the comment may
-            # exist past what was scanned, and the answer must not
-            # claim absence over a listing whose end was never seen.
-            result["truncated"] = True
-            result["truncated_cause"] = "probe_failed"
+        # The walk-level markers bound the absence claim: a capped
+        # or unprobed walk has not seen the whole listing, and the
+        # comment may exist past it.
+        _apply_walk_markers(result, page_cap, probe_failed)
         _check_rate_limit(headers, result)
         return result
 
@@ -1087,16 +1075,9 @@ def get_comment_thread(params):
     # clip its body and spend what is left on the replies.
     comment_bytes = _wire_bytes(comment)
     if comment_bytes > _MAX_FETCH_RESULT_BYTES:
-        comment = dict(comment)
-        # Room for the clip marker and the record's own fields,
-        # MEASURED rather than a fixed allowance (see
-        # _budget_slice). The clip bounds the escaped form because
-        # the budget is measured in wire bytes.
-        body = comment.get("body") or ""
-        rest = _wire_bytes(comment) - _wire_bytes(body)
-        comment["body"], clipped = _clip_body_to_wire(body, max(0, _MAX_FETCH_RESULT_BYTES - rest - 64))
-        if clipped:
-            comment["body_clipped"] = True
+        # The requested comment is never dropped; clip it to the
+        # budget and spend what is left on the replies.
+        comment, _clipped = _fit_single_record(comment, _MAX_FETCH_RESULT_BYTES)
         comment_bytes = _wire_bytes(comment)
     budget = max(0, _MAX_FETCH_RESULT_BYTES - comment_bytes)
     replies.reverse()  # newest first
@@ -1105,7 +1086,7 @@ def get_comment_thread(params):
     # emitted as a body clipped to a bare marker.
     windowed = replies[:max_results]
     budgeted, dropped = _budget_slice(windowed, budget, keep_first=False)
-    result = _fetch_result("replies", budgeted, scanned, page_cap, headers, max_results, dropped)
+    result = _fetch_result("replies", budgeted, scanned, page_cap, probe_failed, headers, max_results, dropped)
     if len(replies) > max_results and "truncated" not in result:
         result["truncated"] = True
     result["comment"] = comment

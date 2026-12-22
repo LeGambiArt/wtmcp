@@ -1754,6 +1754,20 @@ class TestGetReviewComments:
             assert hunk.endswith(" [... 4096 bytes total, clipped]")
             assert with_hunks["comments"][0]["diff_hunk_clipped"] is True
 
+    def test_walker_probe_failure_reports_probe_failed(self):
+        # A failed probe on a fetch walk reports probe_failed like
+        # every other walk -- completeness unknown, retry the call,
+        # quota measurement retained.
+        full_page = [_ic(i, "x", "2026-03-26T10:00:00Z") for i in range(100)]
+        pages = [(200, full_page, {})] * tools._MAX_PAGES + [
+            (429, {"message": "rate limited"}, {"x-ratelimit-remaining": "9"})
+        ]
+        with patch.object(handler, "http", side_effect=pages):
+            result = tools.get_review_details({"repo": "org/repo", "pr_number": 42, "review_id": 7})
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "probe_failed"
+            assert result["_rate_limit_remaining"] == 9
+
     def test_page_cap_marks_truncated(self):
         full_page = [_ic(i, "x", "2026-03-26T10:00:00Z") for i in range(100)]
         pages = [(200, full_page, {})] * (tools._MAX_PAGES + 1)
