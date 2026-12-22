@@ -156,11 +156,20 @@ Comment bodies are clipped at 1500 UTF-8 bytes and diff hunks
   the affected record and flagged `body_clipped` /
   `diff_hunk_clipped` (the inline marker is plain text inside an
   untrusted field and can be forged by a comment author; the flag
-  cannot). Clips bound the serialized size: a 100-record response
-  stays under the server's output guard even for multi-byte text.
-  With `include_hunks` on a 100-record thread of non-Latin text the
-  serialize-to-JSON form can still approach that guard -- prefer
-  `max_results` < 100 with hunks on such threads.
+  cannot). Two forms measure a listing, and the distinction
+  matters: the plugin's stdout line is raw-UTF-8 JSON -- what the
+  handler's 512KB refusal measures, at the same bound the server
+  output guard enforces; the core decodes that line to real runes
+  and the guard re-serializes (TOON by default, 0.97-1.00x the
+  raw JSON), so a result that passes the plugin's refusal passes
+  the guard too. 100 CJK+hunks records measure ~258KB at both.
+  Ensure-ascii escaping (which inflates non-ASCII up to 3x)
+  appears only in the bound oracle's conservative proxy -- the
+  live listing and fetch paths measure raw UTF-8. The fetch
+  budget's _wire_bytes helper is the one escaped-form measurement
+  left on the live path (a conservative over-estimate, honest
+  with its dropped_count markers). The hunks remain opt-in: they
+  dominate listing size regardless of form.
 
 ## URLs
 

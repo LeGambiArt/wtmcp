@@ -241,7 +241,7 @@ tools:
       include_hunks:
         type: boolean
         default: false
-        description: "Include the diff hunk context for each comment (hunks longer than 1KB are clipped, marked inline and flagged diff_hunk_clipped)"
+        description: "Include the diff hunk context for each comment (hunks longer than 1KB are clipped, marked inline and flagged diff_hunk_clipped); hunks dominate listing size -- prefer modest max_results with hunks on non-Latin threads"
       since:
         type: string
         description: "Only return comments CREATED at or after this ISO-8601 timestamp; if more matches exist than max_results, the response is marked truncated; records excluded for unparseable timestamps are counted in skipped_count"
