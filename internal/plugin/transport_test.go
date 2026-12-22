@@ -229,19 +229,21 @@ func TestToolContextSetAndClear(t *testing.T) {
 func TestToolContextBackwardCompat(t *testing.T) {
 	tr := NewTransport(io.Discard, strings.NewReader(""), strings.NewReader(""), 1024)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(proxy.WithToolAccess(context.Background(), "write"))
 	defer cancel()
 
 	tr.SetToolContext("call-1", &ctx)
 
-	// Empty parent_id with exactly one active call: backward compat
-	// Returns found=true but restricted to read-only access.
+	// Empty parent_id with exactly one active call: backward compat.
+	// Returns found=true and preserves the stored context's access
+	// level (init lifecycle contexts use "write" so SAML flows can
+	// POST forms).
 	got, found := tr.ToolContext("")
 	if !found {
 		t.Error("single active call with empty parent_id should return found=true")
 	}
-	if proxy.ToolAccessFromContext(got) != "read" {
-		t.Error("backward-compat fallback should be restricted to read-only access")
+	if proxy.ToolAccessFromContext(got) != "write" {
+		t.Error("backward-compat fallback should preserve the stored context access")
 	}
 }
 
