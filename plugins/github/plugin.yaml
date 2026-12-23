@@ -161,7 +161,17 @@ tools:
     access: read
     description: >
       List files changed in a pull request with status (added/modified/
-      removed), additions, deletions, and the patch diff for each file.
+      removed), additions, deletions, and the patch diff for each
+      file (patches longer than 10KB are clipped, marked inline and
+      flagged patch_clipped). The result carries scanned_count and
+      is bounded by a serialized-byte budget (~350KB): records pass
+      whole while they fit and the rest are dropped with
+      truncated_cause "byte_budget" and a dropped_count -- narrow
+      max_results up front to keep everything. A full window page
+      probes one page deeper: truncated (no cause) means files past
+      the window exist; with truncated_cause "probe_failed" the
+      probe request itself failed -- completeness unknown, retry
+      the call.
     params:
       repo:
         type: string
@@ -404,7 +414,8 @@ tools:
     access: read
     description: >
       List commits in a pull request. Shows SHA, message, author,
-      and date for each commit.
+      and date for each commit (messages longer than 1500 bytes
+      are clipped, marked inline and flagged message_clipped).
     params:
       repo:
         type: string
@@ -509,7 +520,9 @@ tools:
     access: read
     description: >
       List commits for a repository. Optionally filter by branch, tag,
-      or SHA. Returns commit SHA, message, author, and date.
+      or SHA. Returns commit SHA, message, author, and date
+      (messages longer than 1500 bytes are clipped, marked inline
+      and flagged message_clipped).
     params:
       repo:
         type: string

@@ -318,10 +318,140 @@ class TestGetPrFiles:
                 "patch": "@@ ...",
             },
         ]
-        with _mock_http(200, files):
+        with _mock_http(200, files) as mock_http:
             result = tools.get_pr_files({"repo": "org/repo", "pr_number": 42})
             assert result["count"] == 1
             assert result["files"][0]["filename"] == "main.go"
+            assert result["files"][0]["patch"] == "@@ ..."
+            assert "patch_clipped" not in result["files"][0]
+            # The window page was not full: no probe request.
+            assert mock_http.call_count == 1
+
+    def test_patch_clipped_with_flag(self):
+        # An unclipped page of large diffs crosses the server's
+        # output guard, which truncates the tail silently. Patches
+        # clip in the unit the guard measures, with the unforgeable
+        # flag beside the inline marker.
+        files = [
+            {
+                "filename": f"file{i}.go",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1,
+                "changes": 2,
+                "patch": "x" * (tools._MAX_PATCH_BYTES + 500),
+            }
+            for i in range(3)
+        ]
+        with _mock_http(200, files):
+            result = tools.get_pr_files({"repo": "org/repo", "pr_number": 42})
+            patch = result["files"][0]["patch"]
+            assert patch.startswith("x" * tools._MAX_PATCH_BYTES)
+            assert patch.endswith("clipped]")
+            assert all(f["patch_clipped"] is True for f in result["files"])
+
+    def test_output_bounded_under_guard(self):
+        # Bound oracle: a full window of max-size patches must stay
+        # under the server's 512KB output guard, dropping whole
+        # records with the byte_budget cause rather than being
+        # truncated silently by the guard.
+        import json as json_mod
+
+        files = [
+            {
+                "filename": f"src/file{i}.go",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1,
+                "changes": 2,
+                "patch": "x" * tools._MAX_PATCH_BYTES,
+            }
+            for i in range(100)
+        ]
+        with _mock_http(200, files) as mock_http:
+            result = tools.get_pr_files({"repo": "org/repo", "pr_number": 42, "max_results": 100})
+            assert mock_http.call_count == 2  # window page + probe
+            wire = json_mod.dumps(result, separators=(",", ":"), ensure_ascii=True)
+            assert len(wire.encode("utf-8")) < 512 * 1024
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "byte_budget"
+            assert result["dropped_count"] == 100 - result["count"]
+            assert result["count"] < 100
+
+    def test_full_window_probes_second_page(self):
+        # A full window page cannot prove completeness: 58 files
+        # behind a 30-file window look exactly like a 30-file PR.
+        page = [
+            {"filename": f"f{i}", "status": "modified", "additions": 1, "deletions": 1, "changes": 2, "patch": ""}
+            for i in range(30)
+        ]
+        older = [
+            {"filename": f"g{i}", "status": "modified", "additions": 1, "deletions": 1, "changes": 2, "patch": ""}
+            for i in range(8)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page, {}), (200, older, {})],
+        ) as mock_http:
+            result = tools.get_pr_files({"repo": "org/repo", "pr_number": 42})
+            assert mock_http.call_count == 2
+            assert result["count"] == 30
+            assert result["truncated"] is True
+            assert "truncated_cause" not in result
+            assert result["scanned_count"] == 30 + 8
+            # The probe's records are diagnostic, not data.
+            assert all(f["filename"].startswith("f") for f in result["files"])
+
+    def test_window_exactly_full_is_not_truncated(self):
+        page = [
+            {"filename": f"f{i}", "status": "modified", "additions": 1, "deletions": 1, "changes": 2, "patch": ""}
+            for i in range(30)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[(200, page, {}), (200, [], {})],
+        ) as mock_http:
+            result = tools.get_pr_files({"repo": "org/repo", "pr_number": 42})
+            assert mock_http.call_count == 2
+            assert result["count"] == 30
+            assert "truncated" not in result
+
+    def test_full_window_probe_failure_reports_probe_failed(self):
+        page = [
+            {"filename": f"f{i}", "status": "modified", "additions": 1, "deletions": 1, "changes": 2, "patch": ""}
+            for i in range(30)
+        ]
+        with patch.object(
+            handler,
+            "http",
+            side_effect=[
+                (200, page, {"x-ratelimit-remaining": "5"}),
+                (0, {"error": "request failed"}, {}),
+            ],
+        ):
+            result = tools.get_pr_files({"repo": "org/repo", "pr_number": 42})
+            assert result["count"] == 30
+            assert result["truncated"] is True
+            assert result["truncated_cause"] == "probe_failed"
+            assert result["_rate_limit_remaining"] == 5
+
+    def test_max_results_clamped_at_bottom(self):
+        page = [
+            {"filename": f"f{i}", "status": "modified", "additions": 1, "deletions": 1, "changes": 2, "patch": ""}
+            for i in range(60)
+        ]
+        for bad in (0, -5):
+            with patch.object(handler, "http", side_effect=[(200, page, {}), (200, [], {})]):
+                result = tools.get_pr_files({"repo": "org/repo", "pr_number": 42, "max_results": bad})
+                assert result["count"] == 1, bad
+                assert result["files"][0]["filename"] == "f0"
+
+    def test_error_status(self):
+        with _mock_http(404, {"message": "Not Found"}):
+            result = tools.get_pr_files({"repo": "org/repo", "pr_number": 42})
+            assert "error" in result
 
 
 # --- github_get_pr_reviews ---
@@ -2075,6 +2205,26 @@ class TestGetPrCommits:
             assert result["commits"][0]["sha"] == "abc123def456"[:12]
             assert result["commits"][0]["author"] == "alice"
 
+    def test_long_messages_clipped_with_flag(self):
+        # Commit messages are unbounded input from untrusted repos;
+        # they clip like every other listing field.
+        commits = [
+            {
+                "sha": "a" * 40,
+                "commit": {
+                    "message": "x" * (tools._MAX_COMMENT_BODY_BYTES + 100),
+                    "author": {"name": "Alice", "date": "2026-03-25T10:00:00Z"},
+                },
+                "author": {"login": "alice"},
+            },
+        ]
+        with _mock_http(200, commits):
+            result = tools.get_pr_commits({"repo": "org/repo", "pr_number": 42})
+            message = result["commits"][0]["message"]
+            assert message.startswith("x" * tools._MAX_COMMENT_BODY_BYTES)
+            assert message.endswith("clipped]")
+            assert result["commits"][0]["message_clipped"] is True
+
 
 # --- github_search ---
 
@@ -2384,6 +2534,27 @@ class TestListCommits:
             result = tools.list_commits({"repo": "org/repo"})
         assert result["commits"][0]["author"] == "Bob"
 
+    def test_long_messages_clipped_with_flag(self):
+        # Same clip contract as github_get_pr_commits: commit
+        # messages are unbounded input from untrusted repos.
+        resp = [
+            {
+                "sha": "a" * 40,
+                "commit": {
+                    "message": "x" * (tools._MAX_COMMENT_BODY_BYTES + 100),
+                    "author": {"name": "Alice", "date": "2026-01-01"},
+                },
+                "author": {"login": "alice"},
+                "html_url": "url",
+            }
+        ]
+        with _mock_cache_get(None), _mock_http(200, resp), _mock_cache_set():
+            result = tools.list_commits({"repo": "org/repo"})
+        message = result["commits"][0]["message"]
+        assert message.startswith("x" * tools._MAX_COMMENT_BODY_BYTES)
+        assert message.endswith("clipped]")
+        assert result["commits"][0]["message_clipped"] is True
+
 
 # --- plugin.yaml / handler parity ---
 
@@ -2450,6 +2621,7 @@ class TestDocumentedConstants:
         assert tools._MAX_PAGES == 10  # the 1000-record cap
         assert tools._MAX_COMMENT_BODY_BYTES == 1500
         assert tools._MAX_DIFF_HUNK_BYTES == 1024
+        assert tools._MAX_PATCH_BYTES == 10 * 1024
         assert tools._MAX_FETCH_RESULT_BYTES == 350 * 1024
         assert handler._MAX_RESULT_BYTES == 512 * 1024
 

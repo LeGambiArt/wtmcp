@@ -151,8 +151,9 @@ Cost note: a page walk's request count grows with the TOTAL
   every call, because their endpoints expose no newest-first
   ordering. On long threads prefer `since` over large traversals.
 
-Comment bodies are clipped at 1500 UTF-8 bytes and diff hunks
-  (when `include_hunks` is set) at 1024 bytes, marked inline in
+Comment bodies are clipped at 1500 UTF-8 bytes, diff hunks
+  (when `include_hunks` is set) at 1024 bytes, and file patches at
+  10KB, marked inline in
   the affected record and flagged `body_clipped` /
   `diff_hunk_clipped` (the inline marker is plain text inside an
   untrusted field and can be forged by a comment author; the flag

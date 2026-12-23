@@ -16,11 +16,13 @@ _RATE_LIMIT_WARN = 100
 _MAX_CONTENT_BYTES = 50000
 _MAX_DIR_ENTRIES = 200
 _MAX_DIFF_HUNK_BYTES = 1024
+_MAX_PATCH_BYTES = 10 * 1024
 
-# Serialized-byte budget for the two fetch tools. Budgeting the JSON
-# wire form is a conservative proxy for the server guard's TOON wire
-# (measured to exceed JSON by under 1% on mixed content); the margin
-# below the 512KB guard absorbs that difference plus the envelope.
+# Serialized-byte budget for the fetch tools and the file listing.
+# Budgeting the JSON wire form is a conservative proxy for the
+# server guard's TOON wire (measured to exceed JSON by under 1% on
+# mixed content); the margin below the 512KB guard absorbs that
+# difference plus the envelope.
 _MAX_FETCH_RESULT_BYTES = 350 * 1024
 
 
@@ -708,32 +710,58 @@ def get_pr_files(params):
     """List files changed in a PR."""
     repo = params["repo"]
     pr_number = int(params["pr_number"])
-    max_results = min(int(params.get("max_results", 30)), 100)
+    max_results = max(1, min(int(params.get("max_results", 30)), 100))
     _validate_repo(repo)
     owner, name = _split_repo(repo)
 
-    status, body, headers = handler.http(
-        "GET",
-        f"/repos/{owner}/{name}/pulls/{pr_number}/files",
-        query={"per_page": str(max_results)},
-    )
+    path = f"/repos/{owner}/{name}/pulls/{pr_number}/files"
+    query = {"per_page": str(max_results)}
+    status, body, headers = handler.http("GET", path, query=query)
     if status < 200 or status >= 300 or not isinstance(body, list):
         return _http_error(status, body)
 
-    files = [
-        {
+    # A full window page cannot prove completeness: a 100-file PR
+    # behind a 30-file window looks exactly like a 30-file PR.
+    # Probe one page deeper; the probe's records are diagnostic,
+    # not data. A failed probe keeps completeness unknown, its own
+    # cause, and the freshest quota measurement.
+    scanned = len(body)
+    overflow = False
+    probe_failed = False
+    if len(body) >= max_results:
+        ok, p_body, headers = _probe_page(path, query, 2, headers)
+        if ok:
+            scanned += len(p_body)
+            overflow = bool(p_body)
+        else:
+            probe_failed = True
+
+    files = []
+    for f in body[:max_results]:
+        record = {
             "filename": f.get("filename"),
             "status": f.get("status"),
             "additions": f.get("additions"),
             "deletions": f.get("deletions"),
             "changes": f.get("changes"),
-            "patch": f.get("patch", ""),
         }
-        for f in body[:max_results]
-    ]
+        # Patches are the listing's bulk: an unclipped page of large
+        # diffs crosses the server's output guard, which truncates
+        # the tail silently. Clip in the unit the guard measures,
+        # with the unforgeable flag beside the inline marker.
+        record["patch"], patch_clipped = _clip_text(f.get("patch", ""), _MAX_PATCH_BYTES)
+        if patch_clipped:
+            record["patch_clipped"] = True
+        files.append(record)
 
-    result = {"count": len(files), "files": files}
-    _check_rate_limit(headers, result)
+    # A record count cannot bound a full-patch response: budget the
+    # serialized form like the fetch tools, keeping whole records
+    # while they fit and counting the rest as dropped.
+    budgeted, dropped = _budget_slice(files, _MAX_FETCH_RESULT_BYTES)
+    result = _fetch_result("files", budgeted, scanned, False, probe_failed, headers, max_results, dropped)
+    if "truncated_cause" not in result and overflow:
+        # The probe proved files past the window exist.
+        result["truncated"] = True
     return result
 
 
@@ -1167,16 +1195,20 @@ def get_pr_commits(params):
     if status < 200 or status >= 300 or not isinstance(body, list):
         return _http_error(status, body)
 
-    commits = [
-        {
+    commits = []
+    for c in body:
+        record = {
             "sha": c.get("sha", "")[:12],
-            "message": (c.get("commit") or {}).get("message", ""),
             "author": (c.get("author") or {}).get("login", "")
             or (c.get("commit", {}).get("author") or {}).get("name", ""),
             "date": (c.get("commit", {}).get("author") or {}).get("date", ""),
         }
-        for c in body
-    ]
+        # Commit messages are unbounded input from untrusted repos;
+        # clip like every other listing field.
+        record["message"], msg_clipped = _clip_text((c.get("commit") or {}).get("message", ""), _MAX_COMMENT_BODY_BYTES)
+        if msg_clipped:
+            record["message_clipped"] = True
+        commits.append(record)
 
     result = {"count": len(commits), "commits": commits}
     _check_rate_limit(headers, result)
@@ -1416,17 +1448,19 @@ def list_commits(params):
     if status < 200 or status >= 300 or not isinstance(body, list):
         return _http_error(status, body)
 
-    commits = [
-        {
+    commits = []
+    for c in body[:max_results]:
+        record = {
             "sha": c.get("sha", "")[:12],
-            "message": (c.get("commit") or {}).get("message", ""),
             "author": (c.get("author") or {}).get("login", "")
             or (c.get("commit", {}).get("author") or {}).get("name", ""),
             "date": (c.get("commit", {}).get("author") or {}).get("date", ""),
             "html_url": c.get("html_url", ""),
         }
-        for c in body[:max_results]
-    ]
+        record["message"], msg_clipped = _clip_text((c.get("commit") or {}).get("message", ""), _MAX_COMMENT_BODY_BYTES)
+        if msg_clipped:
+            record["message_clipped"] = True
+        commits.append(record)
 
     result = {"count": len(commits), "commits": commits}
     _check_rate_limit(headers, result)
