@@ -24,10 +24,66 @@ _API_HEADERS = {
     "X-GitHub-Api-Version": "2022-11-28",
 }
 
+# Refuse to emit a stdout line larger than this, at the bound the
+# server's output guard enforces (max_output_size, 512KB by
+# default). The guard truncates oversized output silently,
+# mid-record, dropping the tail -- so a result too large for it is
+# refused loudly here instead: the caller gets a structured error
+# naming the size and the remedy, not a mangled half-answer. The
+# envelope is measured in raw UTF-8 -- the form _send writes and
+# the closest proxy for the guard's re-serialized form. Measuring
+# the ensure-ascii escape instead would refuse valid non-ASCII
+# results: a 65K-emoji body is ~262KB raw, ~786KB escaped. The bound also sits far
+# below the transport cap (max_message_size, 10MB by default): a
+# bigger line kills the core's reader loop, and the still-alive
+# plugin then blocks on its undrained pipe -- every subsequent call
+# times out until a reload, which read-only deployments cannot even
+# do. The core's caps are operator-configurable; a deployment
+# raising max_output_size above this bound widens the silent band
+# back. The plugin's own per-tool bounds (byte budget, clips) stay
+# the first line of defense.
+_MAX_RESULT_BYTES: int = 512 * 1024
+
 
 def _send(msg):
-    """Write a JSON message to stdout (core reads it)."""
-    print(json.dumps(msg, separators=(",", ":")), flush=True)
+    """Write a JSON message to stdout (core reads it).
+
+    Raw UTF-8, not ensure-ascii escapes: the escaped form inflates
+    non-ASCII up to 3x, and every size check in this module must
+    measure the same bytes this writes.
+    """
+    print(json.dumps(msg, separators=(",", ":"), ensure_ascii=False), flush=True)
+
+
+def _tool_result_payload(msg_id, tool, result):
+    """Build the tool_result envelope, refusing oversized results.
+
+    An oversized line does not merely lose data -- it kills the
+    transport (see _MAX_RESULT_BYTES). Refusing converts that into
+    a loud, structured error naming the size and the remedy, and
+    the transport survives to serve the next call.
+    """
+    payload = {"id": msg_id, "type": "tool_result", "result": result}
+    # Measured in raw UTF-8, the form _send writes and the closest
+    # proxy for the core guard's re-serialized form: measuring the
+    # ensure-ascii escape instead would refuse valid non-ASCII
+    # results (a 65K-emoji body is ~262KB raw, ~786KB escaped).
+    size = len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    if size <= _MAX_RESULT_BYTES:
+        return payload
+    log(f"result for {tool} serializes to {size} bytes, refusing to send")
+    return {
+        "id": msg_id,
+        "type": "tool_result",
+        "error": {
+            "code": "result_too_large",
+            "message": (
+                f"result for {tool} serializes to {size} bytes "
+                f"(limit {_MAX_RESULT_BYTES}); narrow the request "
+                "and retry"
+            ),
+        },
+    }
 
 
 def _gen_id(prefix="svc"):
@@ -147,11 +203,23 @@ def log(message):
     print(f"github: {message}", file=sys.stderr)
 
 
-def main():
+def merged_tools():
+    """All dispatchable tools: the read tools plus the write tools.
+
+    Extracted from main() so the manifest/dispatch parity test can
+    hold the MERGE itself to account, not just the two name sets
+    separately -- dropping the update() here breaks every write
+    tool at runtime while both sets still look intact.
+    """
     from tools import TOOLS
     from tools_write import WRITE_TOOLS
 
     TOOLS.update(WRITE_TOOLS)
+    return TOOLS
+
+
+def main():
+    tools_map = merged_tools()
 
     log("handler starting")
     global _current_call_id
@@ -177,7 +245,7 @@ def main():
 
         if msg_type == "tool_call":
             tool = msg.get("tool")
-            handler_fn = TOOLS.get(tool)
+            handler_fn = tools_map.get(tool)
             if not handler_fn:
                 _send(
                     {
@@ -194,7 +262,7 @@ def main():
             _current_call_id = msg_id
             try:
                 result = handler_fn(msg.get("params", {}))
-                _send({"id": msg_id, "type": "tool_result", "result": result})
+                _send(_tool_result_payload(msg_id, tool, result))
             except Exception as e:
                 log(f"error in {tool}: {e}")
                 _send(

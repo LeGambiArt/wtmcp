@@ -144,8 +144,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install pytest
-        run: pip install pytest
+      - name: Install test dependencies
+        run: pip install pytest pyyaml
 
       - name: Test Python plugins
         run: python -m pytest plugins/ -v

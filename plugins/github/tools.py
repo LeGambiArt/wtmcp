@@ -2,7 +2,9 @@
 
 import base64
 import hashlib
+import json
 import re
+from datetime import datetime, timezone
 
 import handler
 
@@ -13,28 +15,361 @@ _VALID_PR_STATE = {"open", "closed", "all"}
 _RATE_LIMIT_WARN = 100
 _MAX_CONTENT_BYTES = 50000
 _MAX_DIR_ENTRIES = 200
+_MAX_DIFF_HUNK_BYTES = 1024
+_MAX_PATCH_BYTES = 10 * 1024
+
+# Serialized-byte budget for the fetch tools and the file listing.
+# Budgeting the JSON wire form is a conservative proxy for the
+# server guard's TOON wire (measured to exceed JSON by under 1% on
+# mixed content); the margin below the 512KB guard absorbs that
+# difference plus the envelope.
+_MAX_FETCH_RESULT_BYTES = 350 * 1024
+
+
+def _clip_text(text, limit):
+    """Clip text to limit UTF-8 bytes with an inline byte marker.
+
+    The server's output guard measures SERIALIZED bytes, so the clip
+    bounds the encoded form, not the char count: ASCII keeps `limit`
+    chars, 3-byte CJK keeps limit/3. The guard truncates the tail of
+    oversized output silently, so anything returned must be bounded
+    in the unit the guard measures.
+
+    Returns (text, clipped). clipped is False for input under the
+    limit, so callers can set a structured per-record flag: the
+    inline marker is plain text inside an untrusted field and a
+    comment author can forge it; the flag cannot be forged.
+    """
+    text = text or ""
+    total = len(text.encode("utf-8"))
+    if total <= limit:
+        return text, False
+    clipped = text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+    return clipped + f" [... {total} bytes total, clipped]", True
+
+
+_MAX_COMMENT_BODY_BYTES = 1500
+_MAX_PAGES = 10
+
+
+def _parse_iso8601(text):
+    """Parse an ISO-8601 timestamp as an aware datetime (UTC when
+    naive); returns None if unparseable.
+
+    Accepts the Z suffix GitHub emits (rewritten to +00:00 so the
+    value parses on any supported Python) and treats naive values
+    as UTC, so comparisons never mix naive and aware datetimes.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    text = text.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _parse_since(value):
+    """Parse the `since` param (ISO-8601; naive means UTC).
+
+    Returns (datetime, None) on success, (None, error dict) on bad
+    input so callers get a validation error, not a handler error.
+    """
+    parsed = _parse_iso8601(value)
+    if parsed is None:
+        return None, {"error": "since must be an ISO-8601 timestamp, e.g. 2026-12-11T08:00:00Z"}
+    return parsed, None
+
+
+class _WalkFailed(Exception):
+    """Mid-walk HTTP failure; the whole call fails rather than
+    return a silently partial result.
+
+    Carries the failing response's (status, body, headers) and the
+    records the walk already scanned, so the caller can build an
+    error result that reports the spend -- the walk paid for those
+    requests whether the thread resolved or not.
+    """
+
+    def __init__(self, status, body, headers, scanned=0):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.body = body
+        self.headers = headers
+        self.scanned = scanned
+
+
+def _probe_page(path, base_query, page, headers):
+    """Fetch the diagnostic page past a walk's stopping point.
+
+    The probe is spent only when a walk reaches its cap or its
+    window page comes back full; its records are diagnostic, not
+    data. A failed probe proves nothing -- completeness stays the
+    caller's unknown -- but its response still carries the freshest
+    quota measurement the call saw, so the headers come back either
+    way: a transport failure carries no measurement, and headers,
+    the walk's own last one, is then the freshest the call saw.
+    Returns (ok, body, headers).
+    """
+    query = dict(base_query)
+    query["page"] = str(page)
+    status, body, probe_headers = handler.http("GET", path, query=query)
+    ok = 200 <= status < 300 and isinstance(body, list)
+    return ok, body, probe_headers or headers
+
+
+def _walk_ascending(path, base_query, record_fn):
+    """Walk a chronologically-ascending listing to its end.
+
+    Returns (records, scanned_count, page_cap, probe_failed, headers)
+    with records in ascending order. page_cap is True when the walk
+    stopped at _MAX_PAGES and a probe page past the cap held records;
+    probe_failed is True when that probe request itself failed, so
+    completeness stays unknown -- a different fact than "more data
+    exists", and the failed response's quota measurement still rides
+    in the returned headers. A full page at the cap does not prove
+    the listing continues: a thread of exactly 1000 records ends on
+    a full page, and the probe is spent only when the cap was
+    reached. Raises _WalkFailed on any page's HTTP failure; records
+    from earlier pages are discarded.
+    """
+    records = []
+    scanned = 0
+    page_cap = False
+    probe_failed = False
+    page = 1
+    while True:
+        query = dict(base_query)
+        query["per_page"] = "100"
+        if page > 1:
+            query["page"] = str(page)
+        status, body, headers = handler.http("GET", path, query=query)
+        if status < 200 or status >= 300 or not isinstance(body, list):
+            raise _WalkFailed(status, body, headers, scanned)
+        records.extend(record_fn(r) for r in body)
+        scanned += len(body)
+        if len(body) < 100:
+            break
+        if page >= _MAX_PAGES:
+            # A full page 10 does not prove the listing continues: a
+            # thread of exactly 1000 records ends on a full page.
+            ok, p_body, headers = _probe_page(path, query, page + 1, headers)
+            if ok:
+                scanned += len(p_body)
+                page_cap = len(p_body) > 0
+            else:
+                probe_failed = True
+            break
+        page += 1
+    return records, scanned, page_cap, probe_failed, headers
+
+
+def _apply_walk_markers(result, page_cap, probe_failed):
+    """Set the walk-level truncation markers on a result.
+
+    Cause precedence: page_cap (records beyond the walked window
+    are missing) over probe_failed (completeness unknown -- the
+    caller retries the call). Window- and budget-level causes are
+    the caller's, and fill in only when no walk-level cause
+    applies.
+    """
+    if page_cap:
+        result["truncated"] = True
+        result["truncated_cause"] = "page_cap"
+    elif probe_failed:
+        result["truncated"] = True
+        result["truncated_cause"] = "probe_failed"
+
+
+def _walk_error(failure):
+    """Error result for a failed walk.
+
+    The failing response still carries quota information, and the
+    failure path is where quota matters most: a walk that dies on
+    page 10 has already spent the budget of pages 1-9, and a caller
+    that retries on the error would spend it again. Keep the
+    rate-limit signal and the scanned count so the retrier sees
+    both the budget and the spend.
+    """
+    result = _http_error(failure.status, failure.body)
+    result["scanned_count"] = failure.scanned
+    _check_rate_limit(failure.headers, result)
+    return result
+
+
+def _wire_bytes(value):
+    """Serialized size of a value in compact ensure-ascii JSON.
+
+    A conservative proxy for the server guard's TOON wire (measured
+    to exceed the JSON form by under 1% on mixed content); the
+    fetch budget's margin below the guard absorbs the difference.
+    """
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+
+
+def _clip_body_to_wire(body, wire_limit):
+    """Clip a body so its JSON-escaped form fits wire_limit bytes.
+
+    _clip_text bounds raw UTF-8 bytes, but the escaped wire form
+    inflates non-ASCII up to 3x (astral) and control characters up
+    to 6x -- a raw-byte clip can still overshoot a byte budget.
+    This clip bounds the escaped form itself; the marker reports
+    the raw UTF-8 total, same unit as _clip_text's markers.
+    """
+    body = body or ""
+    if len(json.dumps(body, ensure_ascii=True)) - 2 <= wire_limit:
+        return body, False
+    # Prefix search: the escaped form grows monotonically with the
+    # prefix, so bisect the cut point instead of re-escaping per char.
+    lo, hi = 0, len(body)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(json.dumps(body[:mid], ensure_ascii=True)) - 2 <= wire_limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    total = len(body.encode("utf-8"))
+    return body[:lo] + f" [... {total} bytes total, clipped]", True
+
+
+def _fit_single_record(record, budget):
+    """Fit one over-budget record by clipping its body.
+
+    The headroom is the record's own non-body wire size, MEASURED
+    rather than a fixed allowance -- hunks or a long path ride
+    outside a fixed one and would push the record past the budget.
+    The clip bounds the JSON-escaped form because the budget is
+    measured in wire bytes. Returns (fitted_record, clipped).
+    """
+    record = dict(record)
+    body = record.get("body") or ""
+    rest = _wire_bytes(record) - _wire_bytes(body)
+    record["body"], clipped = _clip_body_to_wire(body, max(0, budget - rest - 64))
+    if clipped:
+        record["body_clipped"] = True
+    return record, clipped
+
+
+def _budget_slice(records, budget, keep_first=True):
+    """Newest-first slice of records under a serialized-byte budget.
+
+    The fetch tools return full bodies, so a record count alone
+    cannot bound the response: eight max-size bodies already cross
+    the server's output guard. Records pass whole while they fit;
+    the first record that does not fit ends the slice, and the rest
+    count as dropped -- full bodies for the newest records beat
+    clipped bodies for all of them. The dropped records are NOT
+    retrievable by narrowing max_results: the slice is newest-first
+    and there is no offset, so a narrower request returns the same
+    newest records; a specific dropped comment is recovered through
+    github_get_comment_thread (a reply id re-roots to its parent).
+    The one exception is a
+    single record over the whole budget: it is kept with its body
+    clipped to fit and flagged body_clipped, because dropping it
+    would leave the caller with nothing. That exception serves
+    listings whose first record IS the answer; a thread's replies
+    are not that -- with keep_first=False a record that cannot fit
+    is dropped like any other, because a body clipped to a bare
+    marker serves nobody and hides behind no result-level marker.
+
+    Input must be newest-first. Returns (shown, dropped_count).
+    """
+    shown = []
+    used = 0
+    dropped = 0
+    for index, record in enumerate(records):
+        size = _wire_bytes(record)
+        if used + size <= budget:
+            shown.append(record)
+            used += size
+            continue
+        if index == 0 and size > budget and not keep_first:
+            dropped = len(records)
+            break
+        if index == 0 and size > budget:
+            # The one record a caller cannot retry around is never
+            # dropped -- clipped to fit and flagged, so there is
+            # always an answer.
+            record, _clipped = _fit_single_record(record, budget)
+            shown.append(record)
+        dropped = len(records) - len(shown)
+        break
+    return shown, dropped
+
+
+def _fetch_result(key, records, scanned, page_cap, probe_failed, headers, max_results, dropped):
+    """Assemble a walked-and-budgeted listing result.
+
+    records must already be newest-first and budget-sliced. Cause
+    precedence: page_cap (records beyond the walked window are
+    missing) over probe_failed (completeness unknown -- the caller
+    retries the call) over byte_budget (records were dropped for
+    size, reported with dropped_count), which fills in only when no
+    walk-level cause applies.
+    """
+    shown = records[:max_results]
+    result = {"count": len(shown), key: shown, "scanned_count": scanned}
+    _apply_walk_markers(result, page_cap, probe_failed)
+    if "truncated_cause" not in result and len(records) > max_results:
+        result["truncated"] = True
+    if dropped:
+        result["dropped_count"] = dropped
+        result["truncated"] = True
+        result.setdefault("truncated_cause", "byte_budget")
+    _check_rate_limit(headers, result)
+    return result
 
 
 def _http_error(status, body):
-    """Format an HTTP error response."""
+    """Format an HTTP error response.
+
+    HTTP errors carry their detail under "message"; transport
+    failures (status 0) carry it under "error" -- a string or the
+    proxy's error envelope -- so a walk that dies mid-loop says why
+    instead of reporting a bare "HTTP 0".
+    """
     msg = f"HTTP {status}"
     if isinstance(body, dict):
         detail = body.get("message", "")
+        if not detail:
+            error = body.get("error")
+            if isinstance(error, dict):
+                detail = error.get("message", "")
+            elif isinstance(error, str):
+                detail = error
         if detail:
             msg += f": {detail}"
     return {"error": msg}
 
 
 def _check_rate_limit(headers, result):
-    """Add rate limit warning if remaining calls are low."""
-    remaining = headers.get("x-ratelimit-remaining") or headers.get("X-RateLimit-Remaining")
+    """Add rate limit warning if remaining calls are low.
+
+    The proxy hands headers over as Go's canonical MIME casing
+    (X-Ratelimit-Remaining), so the lookup matches
+    case-insensitively: exact-case lookups missed the canonical
+    form on every path, and the signal never propagated. A value
+    the int() cannot read is logged rather than swallowed -- a
+    proxy contract change must not kill the signal invisibly,
+    exactly in the low-quota case where it matters.
+    """
+    remaining = None
+    for key, value in headers.items():
+        if key.lower() == "x-ratelimit-remaining":
+            remaining = value
+            break
     if remaining is not None:
         try:
             remaining_int = int(remaining)
             if remaining_int < _RATE_LIMIT_WARN:
                 result["_rate_limit_remaining"] = remaining_int
         except (ValueError, TypeError):
-            pass
+            handler.log(f"unparseable x-ratelimit-remaining value: {remaining!r}")
 
 
 def _validate_org(org):
@@ -375,129 +710,478 @@ def get_pr_files(params):
     """List files changed in a PR."""
     repo = params["repo"]
     pr_number = int(params["pr_number"])
-    max_results = min(int(params.get("max_results", 30)), 100)
+    max_results = max(1, min(int(params.get("max_results", 30)), 100))
     _validate_repo(repo)
     owner, name = _split_repo(repo)
 
-    status, body, headers = handler.http(
-        "GET",
-        f"/repos/{owner}/{name}/pulls/{pr_number}/files",
-        query={"per_page": str(max_results)},
-    )
+    path = f"/repos/{owner}/{name}/pulls/{pr_number}/files"
+    query = {"per_page": str(max_results)}
+    status, body, headers = handler.http("GET", path, query=query)
     if status < 200 or status >= 300 or not isinstance(body, list):
         return _http_error(status, body)
 
-    files = [
-        {
+    # A full window page cannot prove completeness: a 100-file PR
+    # behind a 30-file window looks exactly like a 30-file PR.
+    # Probe one page deeper; the probe's records are diagnostic,
+    # not data. A failed probe keeps completeness unknown, its own
+    # cause, and the freshest quota measurement.
+    scanned = len(body)
+    overflow = False
+    probe_failed = False
+    if len(body) >= max_results:
+        ok, p_body, headers = _probe_page(path, query, 2, headers)
+        if ok:
+            scanned += len(p_body)
+            overflow = bool(p_body)
+        else:
+            probe_failed = True
+
+    files = []
+    for f in body[:max_results]:
+        record = {
             "filename": f.get("filename"),
             "status": f.get("status"),
             "additions": f.get("additions"),
             "deletions": f.get("deletions"),
             "changes": f.get("changes"),
-            "patch": f.get("patch", ""),
         }
-        for f in body[:max_results]
-    ]
+        # Patches are the listing's bulk: an unclipped page of large
+        # diffs crosses the server's output guard, which truncates
+        # the tail silently. Clip in the unit the guard measures,
+        # with the unforgeable flag beside the inline marker.
+        record["patch"], patch_clipped = _clip_text(f.get("patch", ""), _MAX_PATCH_BYTES)
+        if patch_clipped:
+            record["patch_clipped"] = True
+        files.append(record)
 
-    result = {"count": len(files), "files": files}
-    _check_rate_limit(headers, result)
+    # A record count cannot bound a full-patch response: budget the
+    # serialized form like the fetch tools, keeping whole records
+    # while they fit and counting the rest as dropped.
+    budgeted, dropped = _budget_slice(files, _MAX_FETCH_RESULT_BYTES)
+    result = _fetch_result("files", budgeted, scanned, False, probe_failed, headers, max_results, dropped)
+    if "truncated_cause" not in result and overflow:
+        # The probe proved files past the window exist.
+        result["truncated"] = True
     return result
+
+
+def _review_record(r):
+    record = {
+        "id": r.get("id"),
+        "user": (r.get("user") or {}).get("login", ""),
+        "state": r.get("state"),
+        "submitted_at": r.get("submitted_at"),
+    }
+    record["body"], body_clipped = _clip_text(r.get("body", ""), _MAX_COMMENT_BODY_BYTES)
+    if body_clipped:
+        record["body_clipped"] = True
+    return record
 
 
 def get_pr_reviews(params):
-    """List reviews on a PR."""
+    """List reviews on a PR, newest first."""
     repo = params["repo"]
     pr_number = int(params["pr_number"])
+    max_results = max(1, min(int(params.get("max_results", 50)), 100))
     _validate_repo(repo)
     owner, name = _split_repo(repo)
 
-    status, body, headers = handler.http("GET", f"/repos/{owner}/{name}/pulls/{pr_number}/reviews")
-    if status < 200 or status >= 300 or not isinstance(body, list):
-        return _http_error(status, body)
+    try:
+        reviews, scanned, page_cap, probe_failed, headers = _walk_ascending(
+            f"/repos/{owner}/{name}/pulls/{pr_number}/reviews", {}, _review_record
+        )
+    except _WalkFailed as failure:
+        return _walk_error(failure)
 
-    reviews = [
-        {
-            "id": r.get("id"),
-            "user": (r.get("user") or {}).get("login", ""),
-            "state": r.get("state"),
-            "body": r.get("body", ""),
-            "submitted_at": r.get("submitted_at"),
-        }
-        for r in body
-    ]
-
-    result = {"count": len(reviews), "reviews": reviews}
-    _check_rate_limit(headers, result)
-    return result
+    # The endpoint lists chronologically; walk, reverse, keep the
+    # newest slice. On a page cap the walk covered only the oldest
+    # records, so the result is the newest of what was scanned and
+    # is marked truncated accordingly.
+    return _walk_result(reviews, scanned, page_cap, probe_failed, headers, max_results, "reviews")
 
 
 def get_pr_review_comments(params):
     """List inline review comments on a PR."""
     repo = params["repo"]
     pr_number = int(params["pr_number"])
-    max_results = min(int(params.get("max_results", 50)), 100)
+    max_results = max(1, min(int(params.get("max_results", 50)), 100))
+    include_hunks = bool(params.get("include_hunks", False))
+    since_dt = None
+    if params.get("since") is not None:
+        since_dt, err = _parse_since(params["since"])
+        if err:
+            return err
     _validate_repo(repo)
     owner, name = _split_repo(repo)
 
-    status, body, headers = handler.http(
-        "GET",
-        f"/repos/{owner}/{name}/pulls/{pr_number}/comments",
-        query={"per_page": str(max_results)},
-    )
-    if status < 200 or status >= 300 or not isinstance(body, list):
-        return _http_error(status, body)
+    path = f"/repos/{owner}/{name}/pulls/{pr_number}/comments"
+    # Without `since` one newest page is the contract ("N most
+    # recent"). With `since` the fetch walks newest-first pages
+    # until records stop matching or the page cap trips, then the
+    # matches are sliced to max_results -- filtering before slicing,
+    # never the other way around.
+    per_page = 100 if since_dt is not None else max_results
+    base_query = {
+        "sort": "created",
+        "direction": "desc",
+        "per_page": str(per_page),
+    }
 
-    comments = [
-        {
+    comments = []
+    scanned = 0
+    page_cap = False
+    probe_failed = False
+    skipped = 0
+    overflow = False
+    page = 1
+    while True:
+        query = dict(base_query)
+        if page > 1:
+            query["page"] = str(page)
+        status, body, headers = handler.http("GET", path, query=query)
+        if status < 200 or status >= 300 or not isinstance(body, list):
+            # Mid-loop failures drop earlier pages by design: a
+            # monitoring caller gets no data rather than silently
+            # partial data. The quota signal and the scanned count
+            # ride along so a caller retrying the call knows what
+            # the failed walk already spent.
+            result = _http_error(status, body)
+            result["scanned_count"] = scanned
+            _check_rate_limit(headers, result)
+            return result
+
+        records = []
+        for c in body:
+            record = {
+                "id": c.get("id"),
+                "user": (c.get("user") or {}).get("login", ""),
+                "path": c.get("path"),
+                "line": c.get("line"),
+                "side": c.get("side"),
+            }
+            if include_hunks:
+                record["diff_hunk"], hunk_clipped = _clip_text(c.get("diff_hunk", ""), _MAX_DIFF_HUNK_BYTES)
+                if hunk_clipped:
+                    record["diff_hunk_clipped"] = True
+            record["body"], body_clipped = _clip_text(c.get("body", ""), _MAX_COMMENT_BODY_BYTES)
+            if body_clipped:
+                record["body_clipped"] = True
+            record["created_at"] = c.get("created_at")
+            record["in_reply_to_id"] = c.get("in_reply_to_id")
+            records.append(record)
+        scanned += len(records)
+
+        if since_dt is None:
+            comments = records[:max_results]
+            if len(records) >= per_page:
+                # A full window page cannot prove completeness: a
+                # 58-comment thread behind a 50-record window looks
+                # exactly like a complete 50-comment thread. Probe
+                # one page deeper; a non-empty probe means records
+                # older than the window exist. The probe's own
+                # records are diagnostic, not data -- they sit past
+                # the window the caller asked for. A FAILED probe
+                # proves nothing: completeness stays unknown, which
+                # gets its own cause, and the failed response's
+                # quota measurement rides along.
+                ok, p_body, headers = _probe_page(path, query, 2, headers)
+                if ok:
+                    scanned += len(p_body)
+                    overflow = bool(p_body)
+                else:
+                    probe_failed = True
+            break
+
+        skipped += sum(1 for r in records if _parse_iso8601(r["created_at"]) is None)
+        page_matches = [r for r in records if (ts := _parse_iso8601(r["created_at"])) is not None and ts >= since_dt]
+        comments.extend(page_matches)
+
+        # Newest-first: a record predating since marks the boundary,
+        # so everything after it is older too.
+        boundary = any((ts := _parse_iso8601(r["created_at"])) is not None and ts < since_dt for r in records)
+        if len(records) < per_page or boundary:
+            break
+        if page >= _MAX_PAGES:
+            # A full page 10 does not prove the walk continues: a
+            # thread of exactly 1000 records ends on a full page.
+            # Probe one page past the cap before claiming page_cap;
+            # the +1 request is spent only when the cap was reached.
+            # A failed probe keeps today's conservative marker --
+            # the probe is diagnostic, not data, and discarding a
+            # complete 1000-record walk over a failed diagnostic
+            # would be worse than the marker it prevents.
+            ok, p_body, headers = _probe_page(path, query, page + 1, headers)
+            if ok:
+                scanned += len(p_body)
+                # page_cap means matches exist past the cap, so the
+                # probe itself is the test: a probe match proves the
+                # walk continues, while a probe of only older records
+                # (or an empty one) proves it ended. A probe that
+                # straddles the boundary still holds matches that were
+                # never collected, so it must count as a cap.
+                page_cap = any(
+                    (ts := _parse_iso8601(r.get("created_at"))) is not None and ts >= since_dt for r in p_body
+                )
+            else:
+                # The probe could not tell us anything: completeness
+                # stays unknown, which is a different fact than "more
+                # data exists" and gets its own cause -- the caller
+                # retries the call instead of narrowing the window.
+                probe_failed = True
+            break
+        page += 1
+
+    shown = comments[:max_results]
+    # scanned_count is on every result: the walk's request cost was
+    # paid regardless of how much fits the window.
+    result = {"count": len(shown), "comments": shown, "scanned_count": scanned}
+    if skipped:
+        # Records with missing or unparseable timestamps are
+        # excluded by the filter; without a count, a changed
+        # timestamp contract would surface as silently shorter
+        # results.
+        result["skipped_count"] = skipped
+    _apply_walk_markers(result, page_cap, probe_failed)
+    if "truncated_cause" not in result and (len(comments) > max_results or overflow):
+        # More records than the window: with since the walk saw
+        # everything and the overflow is exact; without it the
+        # probe proved records older than the window exist.
+        result["truncated"] = True
+    _check_rate_limit(headers, result)
+    return result
+
+
+def _inline_comment_record(include_hunks):
+    """Record builder for inline review comments, with FULL bodies.
+
+    The fetch tools exist to recover what the listing tools clipped,
+    so bodies are NOT clipped here; the caller bounds the response
+    via max_results. Hunks stay opt-in and clipped -- context, not
+    the recovered content.
+    """
+
+    def build(c):
+        record = {
             "id": c.get("id"),
             "user": (c.get("user") or {}).get("login", ""),
             "path": c.get("path"),
             "line": c.get("line"),
             "side": c.get("side"),
-            "diff_hunk": c.get("diff_hunk", ""),
-            "body": c.get("body", ""),
             "created_at": c.get("created_at"),
             "in_reply_to_id": c.get("in_reply_to_id"),
         }
-        for c in body[:max_results]
-    ]
+        if include_hunks:
+            record["diff_hunk"], hunk_clipped = _clip_text(c.get("diff_hunk", ""), _MAX_DIFF_HUNK_BYTES)
+            if hunk_clipped:
+                record["diff_hunk_clipped"] = True
+        record["body"] = c.get("body") or ""
+        return record
 
-    result = {"count": len(comments), "comments": comments}
+    return build
+
+
+def _walk_result(records, scanned, page_cap, probe_failed, headers, max_results, key):
+    """Newest-first window over a fully walked chronological listing.
+
+    Walked listings arrive oldest-first; _fetch_result expects
+    newest-first and no budget drops, so reverse here and delegate.
+    """
+    records.reverse()
+    return _fetch_result(key, records, scanned, page_cap, probe_failed, headers, max_results, 0)
+
+
+def get_review(params):
+    """Fetch one review, its summary body in full."""
+    repo = params["repo"]
+    pr_number = int(params["pr_number"])
+    review_id = int(params["review_id"])
+    _validate_repo(repo)
+    owner, name = _split_repo(repo)
+
+    # The listing clips review summary bodies at 1500 bytes; this is
+    # the recovery path, so the body comes back whole -- one request,
+    # bounded by the review object itself.
+    status, body, headers = handler.http("GET", f"/repos/{owner}/{name}/pulls/{pr_number}/reviews/{review_id}")
+    if status < 200 or status >= 300 or not isinstance(body, dict):
+        result = _http_error(status, body)
+        _check_rate_limit(headers, result)
+        return result
+    review = {
+        "id": body.get("id"),
+        "user": (body.get("user") or {}).get("login", ""),
+        "state": body.get("state"),
+        "body": body.get("body") or "",
+        "submitted_at": body.get("submitted_at"),
+    }
+    result = {"review": review}
     _check_rate_limit(headers, result)
     return result
+
+
+def get_review_details(params):
+    """List the inline comments submitted as part of one review."""
+    repo = params["repo"]
+    pr_number = int(params["pr_number"])
+    review_id = int(params["review_id"])
+    max_results = max(1, min(int(params.get("max_results", 100)), 100))
+    include_hunks = bool(params.get("include_hunks", False))
+    _validate_repo(repo)
+    owner, name = _split_repo(repo)
+
+    try:
+        comments, scanned, page_cap, probe_failed, headers = _walk_ascending(
+            f"/repos/{owner}/{name}/pulls/{pr_number}/reviews/{review_id}/comments",
+            {},
+            _inline_comment_record(include_hunks),
+        )
+    except _WalkFailed as failure:
+        return _walk_error(failure)
+
+    comments.reverse()  # newest first
+    # Window first, budget second: records past max_results are not
+    # part of the request, so they must not consume budget or show
+    # up in dropped_count -- a window that fits reports no drops
+    # even when the full listing is oversized.
+    windowed = comments[:max_results]
+    budgeted, dropped = _budget_slice(windowed, _MAX_FETCH_RESULT_BYTES)
+    result = _fetch_result("comments", budgeted, scanned, page_cap, probe_failed, headers, max_results, dropped)
+    if len(comments) > max_results and "truncated" not in result:
+        result["truncated"] = True
+    return result
+
+
+def get_comment_thread(params):
+    """Fetch one inline review-comment thread: top comment and replies."""
+    repo = params["repo"]
+    pr_number = int(params["pr_number"])
+    comment_id = int(params["comment_id"])
+    max_results = max(1, min(int(params.get("max_results", 100)), 100))
+    include_hunks = bool(params.get("include_hunks", False))
+    _validate_repo(repo)
+    owner, name = _split_repo(repo)
+
+    # The REST API has no per-thread listing; replies are the
+    # records whose in_reply_to_id points at the top comment, so
+    # the walk collects the whole PR listing and the thread is
+    # filtered out of it.
+    try:
+        records, scanned, page_cap, probe_failed, headers = _walk_ascending(
+            f"/repos/{owner}/{name}/pulls/{pr_number}/comments",
+            {},
+            _inline_comment_record(include_hunks),
+        )
+    except _WalkFailed as failure:
+        return _walk_error(failure)
+
+    # A reply id re-roots to its parent thread: callers hold reply
+    # ids as often as top-level ids.
+    by_id = {r["id"]: r for r in records}
+    comment = by_id.get(comment_id)
+    if comment is not None and comment["in_reply_to_id"]:
+        parent = by_id.get(comment["in_reply_to_id"])
+        if parent is None:
+            # The reply itself was fetched; only its parent is
+            # missing (deleted, or past the walked window). Say
+            # that instead of reporting a scanned record as
+            # absent, and keep the quota signal on this path like
+            # every other result path of the tool.
+            result = {
+                "error": (
+                    f"comment {comment_id} is a reply whose parent "
+                    f"({comment['in_reply_to_id']}) is not in the walked listing"
+                )
+            }
+            result["scanned_count"] = scanned
+            # The walk-level markers bound the absence claim: a
+            # capped or unprobed walk has not seen the whole
+            # listing, and the parent may exist past it.
+            _apply_walk_markers(result, page_cap, probe_failed)
+            _check_rate_limit(headers, result)
+            return result
+        comment = parent
+    if comment is None:
+        result = {"error": f"comment {comment_id} not found on this pull request"}
+        result["scanned_count"] = scanned
+        # The walk-level markers bound the absence claim: a capped
+        # or unprobed walk has not seen the whole listing, and the
+        # comment may exist past it.
+        _apply_walk_markers(result, page_cap, probe_failed)
+        _check_rate_limit(headers, result)
+        return result
+
+    replies = [r for r in records if r["in_reply_to_id"] == comment["id"]]
+    # The requested comment is never dropped -- that is the one
+    # record the caller asked for. If it alone crosses the budget,
+    # clip its body and spend what is left on the replies.
+    comment_bytes = _wire_bytes(comment)
+    if comment_bytes > _MAX_FETCH_RESULT_BYTES:
+        # The requested comment is never dropped; clip it to the
+        # budget and spend what is left on the replies.
+        comment, _clipped = _fit_single_record(comment, _MAX_FETCH_RESULT_BYTES)
+        comment_bytes = _wire_bytes(comment)
+    budget = max(0, _MAX_FETCH_RESULT_BYTES - comment_bytes)
+    replies.reverse()  # newest first
+    # Window first (see get_review_details), and no keep-first: a
+    # reply that cannot fit is dropped with honest markers, never
+    # emitted as a body clipped to a bare marker.
+    windowed = replies[:max_results]
+    budgeted, dropped = _budget_slice(windowed, budget, keep_first=False)
+    result = _fetch_result("replies", budgeted, scanned, page_cap, probe_failed, headers, max_results, dropped)
+    if len(replies) > max_results and "truncated" not in result:
+        result["truncated"] = True
+    result["comment"] = comment
+    return result
+
+
+def _issue_comment_record(c):
+    record = {
+        "id": c.get("id"),
+        "user": (c.get("user") or {}).get("login", ""),
+        "created_at": c.get("created_at"),
+        "updated_at": c.get("updated_at"),
+        "association": c.get("author_association", ""),
+    }
+    record["body"], body_clipped = _clip_text(c.get("body", ""), _MAX_COMMENT_BODY_BYTES)
+    if body_clipped:
+        record["body_clipped"] = True
+    return record
 
 
 def get_comments(params):
     """List conversation comments on an issue or PR."""
     repo = params["repo"]
     issue_number = int(params["issue_number"])
-    max_results = min(int(params.get("max_results", 50)), 100)
+    max_results = max(1, min(int(params.get("max_results", 50)), 100))
+    since_dt = None
+    if params.get("since") is not None:
+        since_dt, err = _parse_since(params["since"])
+        if err:
+            return err
     _validate_repo(repo)
     owner, name = _split_repo(repo)
 
-    status, body, headers = handler.http(
-        "GET",
-        f"/repos/{owner}/{name}/issues/{issue_number}/comments",
-        query={"per_page": str(max_results)},
-    )
-    if status < 200 or status >= 300 or not isinstance(body, list):
-        return _http_error(status, body)
+    # The endpoint's native `since` filters on LAST UPDATED, unlike
+    # the review-comments tool's created-at filter -- GitHub's
+    # semantics, forwarded as UTC.
+    base_query = {}
+    if since_dt is not None:
+        # isoformat, not strftime: strftime truncates to whole
+        # seconds, widening the filter for fractional input;
+        # isoformat keeps microseconds when present and drops
+        # them when not, so echoed values round-trip exactly.
+        base_query["since"] = since_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    try:
+        comments, scanned, page_cap, probe_failed, headers = _walk_ascending(
+            f"/repos/{owner}/{name}/issues/{issue_number}/comments", base_query, _issue_comment_record
+        )
+    except _WalkFailed as failure:
+        return _walk_error(failure)
 
-    comments = [
-        {
-            "id": c.get("id"),
-            "user": (c.get("user") or {}).get("login", ""),
-            "body": c.get("body", ""),
-            "created_at": c.get("created_at"),
-            "updated_at": c.get("updated_at"),
-            "association": c.get("author_association", ""),
-        }
-        for c in body[:max_results]
-    ]
-
-    result = {"count": len(comments), "comments": comments}
-    _check_rate_limit(headers, result)
-    return result
+    # The endpoint lists chronologically; keep the newest slice. On
+    # a page cap the walk covered only the oldest records, so the
+    # result is the newest of what was scanned and is marked
+    # truncated accordingly.
+    return _walk_result(comments, scanned, page_cap, probe_failed, headers, max_results, "comments")
 
 
 def get_pr_commits(params):
@@ -511,16 +1195,20 @@ def get_pr_commits(params):
     if status < 200 or status >= 300 or not isinstance(body, list):
         return _http_error(status, body)
 
-    commits = [
-        {
+    commits = []
+    for c in body:
+        record = {
             "sha": c.get("sha", "")[:12],
-            "message": (c.get("commit") or {}).get("message", ""),
             "author": (c.get("author") or {}).get("login", "")
             or (c.get("commit", {}).get("author") or {}).get("name", ""),
             "date": (c.get("commit", {}).get("author") or {}).get("date", ""),
         }
-        for c in body
-    ]
+        # Commit messages are unbounded input from untrusted repos;
+        # clip like every other listing field.
+        record["message"], msg_clipped = _clip_text((c.get("commit") or {}).get("message", ""), _MAX_COMMENT_BODY_BYTES)
+        if msg_clipped:
+            record["message_clipped"] = True
+        commits.append(record)
 
     result = {"count": len(commits), "commits": commits}
     _check_rate_limit(headers, result)
@@ -760,17 +1448,19 @@ def list_commits(params):
     if status < 200 or status >= 300 or not isinstance(body, list):
         return _http_error(status, body)
 
-    commits = [
-        {
+    commits = []
+    for c in body[:max_results]:
+        record = {
             "sha": c.get("sha", "")[:12],
-            "message": (c.get("commit") or {}).get("message", ""),
             "author": (c.get("author") or {}).get("login", "")
             or (c.get("commit", {}).get("author") or {}).get("name", ""),
             "date": (c.get("commit", {}).get("author") or {}).get("date", ""),
             "html_url": c.get("html_url", ""),
         }
-        for c in body[:max_results]
-    ]
+        record["message"], msg_clipped = _clip_text((c.get("commit") or {}).get("message", ""), _MAX_COMMENT_BODY_BYTES)
+        if msg_clipped:
+            record["message_clipped"] = True
+        commits.append(record)
 
     result = {"count": len(commits), "commits": commits}
     _check_rate_limit(headers, result)
@@ -788,6 +1478,9 @@ TOOLS = {
     "github_get_pr_files": get_pr_files,
     "github_get_pr_reviews": get_pr_reviews,
     "github_get_pr_review_comments": get_pr_review_comments,
+    "github_get_review_details": get_review_details,
+    "github_get_review": get_review,
+    "github_get_comment_thread": get_comment_thread,
     "github_get_comments": get_comments,
     "github_get_pr_commits": get_pr_commits,
     "github_search": search,
