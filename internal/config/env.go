@@ -58,6 +58,13 @@ type EnvLoadOptions struct {
 	// (same behavior as "no password configured").
 	VaultPassword func(vaultID string) ([]byte, error)
 
+	// VaultPasswordEnvFiles returns WTMCP_VAULT_PASSWORD_FILE values
+	// the resolver already consumed. The env var is unset on first
+	// read — which in non-lazy startup happens before the plugin
+	// manager exists — so the manager needs this to redact the path
+	// from LLM-visible disable reasons. Nil means none.
+	VaultPasswordEnvFiles func() []string
+
 	// Decryptor handles both $ANSIBLE_VAULT and $WTMCP_VAULT files.
 	// When set, it is preferred over VaultPassword for all encrypted
 	// files. When nil, falls back to VaultPassword (backward compat).
@@ -232,7 +239,8 @@ func decryptWithDecryptor(data []byte, group string, d secrets.VaultDecryptor) (
 func decryptAndParse(data []byte, opts EnvLoadOptions) (map[string]string, error) {
 	if opts.VaultPassword == nil {
 		return nil, fmt.Errorf("encrypted file but no vault password configured — " +
-			"set WTMCP_VAULT_PASSWORD or secrets.vault_password_file in config.yaml")
+			"set WTMCP_VAULT_PASSWORD, WTMCP_VAULT_PASSWORD_FILE, secrets.vault_password_command, " +
+			"secrets.vault_password_keyring, or secrets.vault_password_file in config.yaml")
 	}
 
 	lines := strings.SplitN(string(data), "\n", 2)

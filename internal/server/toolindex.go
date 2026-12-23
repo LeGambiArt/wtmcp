@@ -21,15 +21,18 @@ const (
 // Contains only safe-to-expose fields — no manifest pointer,
 // no resolved config, no credentials.
 type ToolEntry struct {
-	Name          string
-	Plugin        string
-	Description   string
-	Access        string
-	Visibility    string
-	ParamNames    []string
-	Def           plugin.ToolDef // safe: contains only YAML-level schema
-	Disabled      bool
-	DisableReason string
+	Name        string
+	Plugin      string
+	Description string
+	Access      string
+	Visibility  string
+	ParamNames  []string
+	Def         plugin.ToolDef // safe: contains only YAML-level schema
+	Disabled    bool
+	// Cold marks entries of a not-yet-started lazy plugin: the
+	// category summary appends a ", cold" label so the model knows
+	// the first call starts the plugin (possibly a vault unlock).
+	Cold bool
 }
 
 // searchResult is the safe subset returned to callers via JSON.
@@ -218,11 +221,16 @@ func (idx *ToolIndex) CategorySummaryFunc(keep func(ToolEntry) bool) string {
 		plugins[entry.Plugin] = append(plugins[entry.Plugin], entry.Name)
 	}
 
-	// Track which plugins are disabled (any disabled tool marks the plugin).
+	// Track which plugins are disabled or cold (any tool marking
+	// the plugin carries it to the whole plugin's label).
 	disabledPlugins := make(map[string]bool)
+	coldPlugins := make(map[string]bool)
 	for _, entry := range idx.entries {
 		if entry.Disabled && (keep == nil || keep(entry)) {
 			disabledPlugins[entry.Plugin] = true
+		}
+		if entry.Cold {
+			coldPlugins[entry.Plugin] = true
 		}
 	}
 
@@ -237,6 +245,9 @@ func (idx *ToolIndex) CategorySummaryFunc(keep func(ToolEntry) bool) string {
 		if disabledPlugins[p] {
 			label += ", disabled"
 		}
+		if coldPlugins[p] {
+			label += ", cold — first call starts the plugin (may require the vault unlock)"
+		}
 		fmt.Fprintf(&sb, "- %s (%s): %s",
 			p, label, strings.Join(examples, ", "))
 		if len(tools) > 3 {
@@ -247,8 +258,13 @@ func (idx *ToolIndex) CategorySummaryFunc(keep func(ToolEntry) bool) string {
 	return sb.String()
 }
 
-// buildEntries creates index entries from loaded and disabled plugin manifests.
-// When readOnly is true, write-access tools are excluded from the index.
+// buildEntries creates index entries from loaded, disabled, and
+// cold plugin manifests. Cold plugins (lazy start, not yet
+// started) are indexed from their manifests so tool_search can
+// find their deferred tools — their tools are callable (the
+// dispatch layer cold-starts on first use), so searchability must
+// not lag behind. When readOnly is true, write-access tools are
+// excluded from the index.
 func buildEntries(mgr *plugin.Manager, readOnly bool) []ToolEntry {
 	loaded := mgr.LoadedPlugins()
 	loadedSet := make(map[string]bool, len(loaded))
@@ -260,20 +276,20 @@ func buildEntries(mgr *plugin.Manager, readOnly bool) []ToolEntry {
 
 	var entries []ToolEntry
 	for _, manifest := range mgr.Manifests() {
-		dp, isDisabled := disabled[manifest.Name]
-		if !loadedSet[manifest.Name] && !isDisabled {
+		_, isDisabled := disabled[manifest.Name]
+		isCold := !loadedSet[manifest.Name] && !isDisabled && mgr.IsCold(manifest.Name)
+		if !loadedSet[manifest.Name] && !isDisabled && !isCold {
 			continue
 		}
 
 		for _, tool := range manifest.Tools {
-			// Reserved management names are never registered for a plugin
-			// (see registerPluginTools), so they must not be indexed either:
-			// profiles exempt these names, and tool_search would otherwise
-			// reveal the plugin's definition to every connection.
-			if excludedTools[tool.Name] {
-				continue
-			}
-			if readOnly && !tool.IsReadOnly() {
+			// The index must apply the SAME manifest-local eligibility
+			// checks as tool registration: a tool skipped at
+			// registration (schema construction/compilation) must not
+			// be advertised by tool_search, or the model calls a name
+			// tools/call cannot serve.
+			if _, ok, err := checkToolEligible(tool, false, readOnly); !ok {
+				_ = err // the registration path logs the reason
 				continue
 			}
 
@@ -298,7 +314,9 @@ func buildEntries(mgr *plugin.Manager, readOnly bool) []ToolEntry {
 			}
 			if isDisabled {
 				entry.Disabled = true
-				entry.DisableReason = dp.Reason
+			}
+			if isCold {
+				entry.Cold = true
 			}
 			entries = append(entries, entry)
 		}

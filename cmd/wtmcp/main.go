@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -169,13 +170,27 @@ func run(forceStdio bool) error {
 		logPath = filepath.Join(wd, "logs", "server.log")
 	}
 	logsDir := filepath.Dir(logPath)
-	if err := os.MkdirAll(logsDir, 0o700); err == nil {
-		if logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil { //nolint:gosec // log file in user's config dir
-			log.SetOutput(logFile)
-			log.SetFlags(log.LstdFlags | log.Lshortfile)
-			log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
-			fmt.Fprintf(os.Stderr, "wtmcp %s, log file at %s\n", Version, logPath)
+	_ = os.MkdirAll(logsDir, 0o700)                                                      // a failed mkdir falls through to the OpenFile error below
+	logFile, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // log file in user's config dir
+	if openErr != nil {
+		// The configured log path is unusable: fall back to a temp
+		// file, never the inherited stderr — under the stdio
+		// transport os.Stderr is the MCP client's pipe, and failure
+		// paths log verbatim broker detail (argv, stderr tails) that
+		// the masked texts deliberately keep away from
+		// client-visible surfaces. Both paths unusable (vanishingly
+		// rare) keeps stderr: the process must log somewhere.
+		if tmp, tmpErr := os.CreateTemp("", "wtmcp-server-*.log"); tmpErr == nil {
+			logFile = tmp
+			logPath = tmp.Name()
+			openErr = nil
 		}
+	}
+	if openErr == nil {
+		log.SetOutput(logFile)
+		log.SetFlags(log.LstdFlags | log.Lshortfile)
+		log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
+		fmt.Fprintf(os.Stderr, "wtmcp %s, log file at %s\n", Version, logPath)
 	}
 
 	// Load scoped env.d groups (not into process env)
@@ -184,9 +199,17 @@ func run(forceStdio bool) error {
 	defer func() { _ = vaultCloser.Close() }()
 
 	// Construct VaultDecryptor for both $ANSIBLE_VAULT and $WTMCP_VAULT.
+	// decryptorCtx bounds pinentry prompts: TLS credential prep in a
+	// cold-start flight can park on a pinentry dialog no one answers
+	// during shutdown. The cleanup goroutine cancels it at signal
+	// time (before ShutdownAll joins in-flight flights); this defer
+	// is the backstop when run() returns without reaching it.
+	decryptorCtx, decryptorCancel := context.WithCancel(context.Background())
+	defer decryptorCancel()
 	decryptor, err := secrets.NewMultiDecryptor(secrets.MultiDecryptorConfig{
 		AnsibleResolver: vaultResolver,
 		UsePinentry:     true,
+		ShutdownCtx:     decryptorCtx,
 	})
 	if err != nil {
 		log.Printf("WARNING: vault decryptor unavailable: %v", err)
@@ -199,20 +222,75 @@ func run(forceStdio bool) error {
 	}
 
 	envOpts := config.EnvLoadOptions{
-		VaultPassword: vaultResolver,
-		Decryptor:     decryptor,
+		VaultPassword:         vaultResolver,
+		VaultPasswordEnvFiles: vaultCloser.ConsumedEnvFiles,
+		Decryptor:             decryptor,
 	}
-	envResult, err := config.LoadEnvGroups(envDir, envOpts)
-	if err != nil {
-		return fmt.Errorf("load env: %w", err)
+
+	// Signal handling must exist before the first decrypt that can
+	// park on a child: the broker exec runs in its own process group
+	// (Setpgid), so a SIGTERM that reaches wtmcp BEFORE this point
+	// kills it with the default disposition — the Close() defers
+	// below never run, the broker never sees the signal, and it
+	// stays parked on the hardware-token prompt until its timeout,
+	// burning a retry strike for the next process. The watcher
+	// cancels the resolver so the eager LoadEnvGroups below unwinds
+	// promptly; returning ctx.Err() afterward lets the defers reap
+	// the broker.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// The watcher covers ONLY the env section: the manager does not
+	// exist yet, so its cancels fire without BeginShutdown — past
+	// this section that would race the flag-first observers (a
+	// parked decrypt unwinding as "context canceled" while
+	// shuttingDown is still false). Retire it once the section
+	// completes; every later signal belongs to the observer before
+	// LoadAll, which flips the flag BEFORE cancelling.
+	envDone := make(chan struct{})
+	retireWatcher := sync.OnceFunc(func() { close(envDone) })
+	defer retireWatcher()
+	go func() {
+		select {
+		case <-ctx.Done():
+			vaultCloser.Cancel()
+			decryptorCancel()
+		case <-envDone:
+		}
+	}()
+	// With lazy start, no bulk env.d decryption: groups load
+	// per-plugin on first use (Manager.StartCold), so startup never
+	// costs the vault unlock ceremony for plugins the session may
+	// not use.
+	var envGroups config.EnvGroups
+	var envErrors map[string]string
+	var envDirError string
+	if cfg.Plugins.LazyStart {
+		envGroups = make(config.EnvGroups)
+		envErrors = make(map[string]string)
+	} else {
+		envResult, err := config.LoadEnvGroups(envDir, envOpts)
+		if err != nil {
+			return fmt.Errorf("load env: %w", err)
+		}
+		envGroups = envResult.Groups
+		envErrors = envResult.Errors
+		envDirError = envResult.DirError
+		if envResult.DirError != "" {
+			msg := fmt.Sprintf("WARNING: env.d directory error, all credential plugins disabled: %s", envResult.DirError)
+			log.Println(msg)
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		for group, msg := range envResult.Errors {
+			log.Printf("WARNING: env group %s disabled: %s", group, msg)
+		}
 	}
-	if envResult.DirError != "" {
-		msg := fmt.Sprintf("WARNING: env.d directory error, all credential plugins disabled: %s", envResult.DirError)
-		log.Println(msg)
-		fmt.Fprintln(os.Stderr, msg)
-	}
-	for group, msg := range envResult.Errors {
-		log.Printf("WARNING: env group %s disabled: %s", group, msg)
+	retireWatcher()
+	// A signal during the eager unlock must not continue building
+	// the server: return the cancellation so the deferred Close()
+	// calls reap the broker instead of leaving it parked on the
+	// hardware-token prompt.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// CLI flag escalates to read-only (one-way: cannot disable via CLI
@@ -220,9 +298,6 @@ func run(forceStdio bool) error {
 	if readOnly {
 		cfg.ReadOnly = true
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	authReg := auth.NewRegistry()
 
@@ -270,6 +345,7 @@ func run(forceStdio bool) error {
 	}
 
 	mgrOpts.Decryptor = decryptor
+	mgrOpts.VaultReset = vaultCloser.ResetNegativeCache
 
 	dataDir := filepath.Join(wd, "data")
 	sbMgr, err := sandbox.NewManager(cfg.Sandbox, dataDir)
@@ -294,8 +370,28 @@ func run(forceStdio bool) error {
 		}
 	}
 
-	mgr := plugin.NewManager(authReg, httpProxy, cacheStore, cfg, envResult.Groups, envResult.Errors, envResult.DirError, wd, envDir, envOpts, sessionDir, mgrOpts)
+	mgr := plugin.NewManager(authReg, httpProxy, cacheStore, cfg, envGroups, envErrors, envDirError, wd, envDir, envOpts, sessionDir, mgrOpts)
+	// Non-lazy startup resolves env.d before the manager exists, and
+	// the resolver consumes WTMCP_VAULT_PASSWORD_FILE on first read.
+	// Hand the consumed path to the reason sanitizer — it must keep
+	// the path out of LLM-visible disable reasons, and the env var is
+	// gone by the time NewManager could snapshot it.
 	mgr.SetSandbox(sbMgr)
+
+	// Startup window: the cleanup goroutine below needs the watcher
+	// and cache store, which do not exist yet. A signal during the
+	// startup vault unlocks (auth-provider credential groups, eager
+	// TLS/OAuth2 prep) must still unwind the decrypt dependencies
+	// immediately — the broker/keyring/pinentry waits are bounded by
+	// these cancels, not by LoadAll's context — and flip the manager
+	// flag so the LoadAll guards fire. All three calls are idempotent;
+	// the later goroutine repeats them alongside its own work.
+	go func() {
+		<-ctx.Done()
+		mgr.BeginShutdown()
+		vaultCloser.Cancel()
+		decryptorCancel()
+	}()
 
 	if err := mgr.Discover(cfg.PluginDirs, cfg.UserPluginDir); err != nil {
 		return fmt.Errorf("plugin discovery: %w", err)
@@ -325,9 +421,33 @@ func run(forceStdio bool) error {
 	if auditLogFile == "" {
 		auditLogFile = filepath.Join(wd, "logs", "audit.log")
 	}
+	// Resolve the effective transport before the audit guard below:
+	// the CLI flag and forced-stdio mode change it, and the guard
+	// must see the same value the transport will use. The configured
+	// transport is kept for warnForcedStdio, which exists to warn
+	// that a config written for network agents is being forced to
+	// stdio.
+	configuredTransport := cfg.Server.Transport
+	if forceStdio {
+		cfg.Server.Transport = config.TransportStdio
+	} else if transportFlag != "" {
+		cfg.Server.Transport = transportFlag
+	}
+	auditStdout := cfg.Audit.Stdout
+	if auditStdout && cfg.Server.Transport == "stdio" {
+		// The audit log carries verbatim vault failure reasons (broker
+		// argv, stderr tails) by design — the server log is the
+		// designated channel. On stdio that channel is the same pipe
+		// as the JSON-RPC protocol: echoing audit entries there both
+		// corrupts the protocol and hands the model the raw chains
+		// the LLM-visible texts deliberately mask. Force the entries
+		// to the log file only.
+		log.Println("WARNING: audit.stdout disabled: stdio transport shares the audit channel with the protocol; audit entries go to the log file")
+		auditStdout = false
+	}
 	auditor, err := audit.New(audit.Config{
 		LogFile:     auditLogFile,
-		Stdout:      cfg.Audit.Stdout,
+		Stdout:      auditStdout,
 		ScrubFields: cfg.Audit.ScrubFields,
 		FullParams:  cfg.Audit.FullParams,
 		MaxSizeMB:   cfg.Audit.MaxSizeMB,
@@ -381,17 +501,14 @@ func run(forceStdio bool) error {
 		// Post-load: swap tools for plugins that failed to start
 		// from normal registrations to [DISABLED] stubs, register
 		// plugin-provided resources, and rebuild the tool index.
-		server.SwapStartFailedTools(srv, mgr, cfg, auditor, toolOwners)
-		server.RegisterPluginResources(srv, mgr, collector)
-		index.Rebuild(mgr)
+		server.ReconcileStartupRegistrations(srv, mgr, cfg, index, collector, auditor, toolOwners)
 		log.Printf("all plugins loaded (%d)", len(mgr.LoadedPlugins()))
 	}()
 
-	// Apply CLI flag overrides for serve command.
+	// Apply CLI flag overrides for serve command. The transport
+	// itself was already resolved before the audit guard; host and
+	// port apply here.
 	if !forceStdio {
-		if transportFlag != "" {
-			cfg.Server.Transport = transportFlag
-		}
 		if hostFlag != "" {
 			cfg.Server.Host = hostFlag
 		}
@@ -401,8 +518,7 @@ func run(forceStdio bool) error {
 	} else {
 		// The log goes to a file here, so a config set up for network
 		// agents with profiles would otherwise lose them silently.
-		warnForcedStdio(os.Stderr, cfg.Server.Transport, resolver, profileFlag)
-		cfg.Server.Transport = config.TransportStdio
+		warnForcedStdio(os.Stderr, configuredTransport, resolver, profileFlag)
 	}
 
 	if err := cfg.Server.Validate(); err != nil {
@@ -430,6 +546,23 @@ func run(forceStdio bool) error {
 	go func() {
 		defer close(cleanupDone)
 		<-ctx.Done()
+		// Flag shutdown BEFORE cancelling the decrypt dependencies:
+		// a start or reload unwound by the cancels must bail at its
+		// re-checks (ErrShuttingDown), not fail attribution with
+		// "context canceled" while the flag is still unset — the
+		// disable records would reach the operator through control
+		// results and the audit log while the server still serves.
+		mgr.BeginShutdown()
+		// Cancel the vault resolver and the decryptor BEFORE joining
+		// the watcher: a control reload parked behind a broker-blocked
+		// cold start holds the manager locks Stop() waits on, and the
+		// cancels are what unwind the blocked resolves (broker exec
+		// kill, keyring read select, pinentry prompt kill) so the
+		// reload can finish and Stop() return. Close() after
+		// serveAndWait still does the full teardown (joining execs,
+		// zeroing caches); both cancels are idempotent.
+		vaultCloser.Cancel()
+		decryptorCancel()
 		controlWatcher.Stop()
 		cacheStore.Close() //nolint:errcheck,gosec // best-effort on shutdown
 	}()
@@ -443,6 +576,14 @@ func run(forceStdio bool) error {
 
 	// Sequential shutdown: transport drained, now safe to tear down.
 	log.Println("shutting down plugins...")
+	// Close the vault resolver BEFORE the plugin shutdown: a
+	// resolve may be parked in a broker exec or a keyring read,
+	// and the closer's cancel is what interrupts both (Close also
+	// joins in-flight execs, bounded). ShutdownAll's join timeout
+	// can only bound waits that end.
+	if err := vaultCloser.Close(); err != nil {
+		log.Printf("vault resolver close: %v", err)
+	}
 	mgr.WaitLoaded()
 	mgr.ShutdownAll(context.Background())
 	if collector != nil {
@@ -504,6 +645,9 @@ func runCheck() error {
 		fmt.Printf("plugin mode: default\n")
 	}
 	fmt.Printf("user plugins: %v\n", result.Config.Plugins.UserPlugins)
+	if result.Config.Plugins.LazyStart {
+		fmt.Printf("lazy start: enabled (plugins start on first use)\n")
+	}
 
 	diagnostic.PrintVaultStatus(os.Stdout, result)
 	diagnostic.PrintEnvGroups(os.Stdout, result)

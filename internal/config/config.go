@@ -137,6 +137,14 @@ type PluginsConfig struct {
 	UserPlugins       bool          `yaml:"user_plugins"`
 	Disabled          []string      `yaml:"disabled"`
 	Enabled           []string      `yaml:"enabled"`
+	// LazyStart defers both env.d decryption and plugin process
+	// start to the first tool call that needs the plugin. Plugins
+	// stay "cold" (manifest only — tools still list from
+	// plugin.yaml) until first use. Designed for hardware-token
+	// vault password brokers where eager decryption costs an
+	// unlock ceremony per startup for credentials the session may
+	// never use. Auth-providing plugins still load eagerly.
+	LazyStart bool `yaml:"lazy_start"`
 }
 
 // OutputConfig controls tool result encoding.
@@ -482,6 +490,14 @@ func Load(configPath, workdir string) (*Config, error) {
 	}
 
 	if err := ValidateVaultIDConfigs(cfg.Secrets.VaultIDs); err != nil {
+		return nil, err
+	}
+
+	if err := ValidateVaultPasswordCommand(cfg.Secrets.VaultPasswordCommand, cfg.Secrets.VaultPasswordCommandTimeout); err != nil {
+		return nil, err
+	}
+
+	if err := ValidateVaultPasswordKeyring(cfg.Secrets.VaultPasswordKeyring, cfg.Secrets.VaultPasswordKeyringTimeout); err != nil {
 		return nil, err
 	}
 

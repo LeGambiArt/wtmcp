@@ -11,6 +11,7 @@ import (
 	"log"
 	"maps"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -277,7 +278,7 @@ func New(version string, manager *plugin.Manager, cfg *config.Config, index *Too
 	}
 
 	// Register disabled plugin tools with [DISABLED] descriptions
-	registerDisabledPluginTools(srv, disabled, progressive, cfg.ReadOnly, auditor, toolOwners)
+	registerDisabledPluginTools(srv, manager, disabled, progressive, cfg.ReadOnly, auditor, toolOwners)
 
 	// Register context files as MCP resources
 	registerContextResources(srv, manager, collector)
@@ -287,6 +288,38 @@ func New(version string, manager *plugin.Manager, cfg *config.Config, index *Too
 
 	// Register resources from resource provider plugins
 	RegisterPluginResources(srv, manager, collector)
+	// Cold-start completion hook: the startup registration above is
+	// a no-op for cold plugins (no handle yet), so the manager fires
+	// this for every plugin it brings up — including dependencies
+	// and starts whose caller abandoned mid-unlock. registerHandleResources
+	// is idempotent (map-keyed by URI) and mcp-go emits
+	// resources/list_changed per AddResource. The hook runs outside
+	// the manager's locks; a slow registration delays no other start.
+	manager.OnPluginStarted(func(name string, _ *plugin.Handle) {
+		// The handle may have been replaced between the manager's
+		// callback lookup and this callback; re-fetch under the
+		// reload lock so resource registration cannot resurrect the
+		// old handle's resources after a concurrent reload.
+		if toolOwners != nil {
+			toolOwners.reloadMu.Lock()
+			defer toolOwners.reloadMu.Unlock()
+		}
+		handle := manager.Handle(name)
+		if handle == nil {
+			return
+		}
+		registerHandleResources(srv, name, handle, collector)
+	})
+	manager.OnColdFlightDone(func() {
+		// A flight whose caller abandoned it still changed the
+		// manager state the registrations render; reconcile under the
+		// reload lock so the sweep cannot interleave with a reload.
+		if toolOwners != nil {
+			toolOwners.reloadMu.Lock()
+			defer toolOwners.reloadMu.Unlock()
+		}
+		reconcilePluginRegistrations(deps)
+	})
 
 	// Built-in management tools
 	registerManagementTools(deps)
@@ -340,6 +373,210 @@ func declaredSchemaHash(def plugin.ToolDef) string {
 	return fmt.Sprintf("%x", sha256.Sum256(payload))
 }
 
+// disabledPlugin returns the disable entry for a plugin, if any.
+// An empty plugin name never matches.
+func disabledPlugin(mgr *plugin.Manager, name string) (plugin.DisabledPlugin, bool) {
+	if name == "" {
+		return plugin.DisabledPlugin{}, false
+	}
+	dp, ok := mgr.DisabledPlugins()[name]
+	return dp, ok
+}
+
+// sendColdStartProgress emits a notifications/progress update for a
+// cold start when the request carries a progress token. Best-effort:
+// a client that cannot receive it must not fail the tool call.
+func sendColdStartProgress(ctx context.Context, srv *mcpserver.MCPServer, req mcp.CallToolRequest, progress float64, message string) {
+	if req.Params.Meta == nil || req.Params.Meta.ProgressToken == nil {
+		return
+	}
+	_ = srv.SendNotificationToClient(ctx, "notifications/progress", map[string]any{
+		"progressToken": req.Params.Meta.ProgressToken,
+		"progress":      progress,
+		"message":       message,
+	})
+}
+
+// vaultFailureText is the LLM-visible text for vault password source
+// failures. The verbatim reason (broker argv, exit codes, agent
+// messages) stays in the server log — disablePlugin and the
+// dispatch cold-start handler both log it — because it teaches the
+// model to run the broker itself. What the model needs is the
+// recovery path: the resolver owns the exec, and a plugin_reload
+// after the transient retry window retries the unlock.
+func vaultFailureText(plugName, reason string, mayNameDependency func(string) bool) string {
+	dep, isDep := dependencyFromDisabledReason(reason)
+	if isDep && mayNameDependency != nil && !mayNameDependency(dep) {
+		// The dependency's name is not visible to this caller (a
+		// profile-filtered surface). Keep the recovery honest without
+		// naming the plugin: revealing it here would leak a plugin the
+		// profile deliberately hides.
+		return fmt.Sprintf("plugin %s is disabled: it requires a disabled dependency whose vault password source failed. "+
+			"Do not run the vault password broker or try to decrypt anything yourself — the full failure reason is in the server log. "+
+			"Once the dependency is enabled, call plugin_reload(name=%q) to enable %s.",
+			plugName, plugName, plugName)
+	}
+	target := plugName
+	lead := fmt.Sprintf("plugin %s is disabled: the vault password source failed", plugName)
+	if isDep {
+		// A dependency chain: the dependent's own source did not
+		// fail, and reloading the dependent can never clear the
+		// dependency's failure — name the dependency and point the
+		// recovery at it.
+		target = dep
+		lead = fmt.Sprintf("plugin %s is disabled: it requires plugin %s, whose vault password source failed", plugName, dep)
+	}
+	body := lead + " (typically a denied unlock, a mistyped PIN, or a missing source). " +
+		"Do not run the vault password broker or try to decrypt anything yourself — the full failure reason is in the server log. "
+	var recovery string
+	if strings.Contains(reason, "vault password keyring") {
+		// The keyring source re-probes locked-collection state on its
+		// own: an at-cap entry expires after five minutes and the
+		// next resolve re-reads, so no restart is ever needed.
+		recovery = fmt.Sprintf("If the unlock was denied or the keyring was locked, wait about five minutes for the re-probe window and then call plugin_reload(name=%q); the source recovers on its own.", target)
+	} else {
+		recovery = fmt.Sprintf("If the unlock was denied or the PIN was mistyped, wait about a minute for "+
+			"the retry window and then call plugin_reload(name=%q) to retry the "+
+			"unlock; otherwise fix the source and reload. If reload keeps "+
+			"failing with the same error, the retry budget is exhausted and "+
+			"the server must be restarted after fixing the source.", target)
+	}
+	if isDep {
+		// The return step: reloading the dependency revives IT, but
+		// the dependent stays disabled with this stale reason and no
+		// surface prescribes the action that revives IT — name it or
+		// the recovery never terminates.
+		recovery += fmt.Sprintf(" Once plugin %s is enabled, call plugin_reload(name=%q) to enable %s.", dep, plugName, plugName)
+	}
+	return body + recovery
+}
+
+// dependencyFromDisabledReason extracts the dependency name from a
+// composed disable reason (plugin.DisabledByDependencyPrefix +
+// %q + plugin.DisabledByDependencyMiddle + the dependency's own
+// reason), reporting whether the reason is a dependency-chain
+// reason.
+func dependencyFromDisabledReason(reason string) (string, bool) {
+	rest, ok := strings.CutPrefix(reason, plugin.DisabledByDependencyPrefix)
+	if !ok {
+		return "", false
+	}
+	quoted, _, ok := strings.Cut(rest, plugin.DisabledByDependencyMiddle)
+	if !ok {
+		return "", false
+	}
+	dep, err := strconv.Unquote(quoted)
+	if err != nil {
+		return "", false
+	}
+	return dep, true
+}
+
+// vaultSourceFailure reports whether a disable reason originates
+// from a vault password SOURCE — a broker exec or a keyring read.
+// Only those failures warrant the masked vaultFailureText: their
+// verbatim reasons can carry argv, stderr tails, and host paths,
+// and their recovery is the retry window or a restart.
+// Configuration errors ("vault password file: ... mode 0644 ...",
+// "no vault password configured — set ...") keep their sanitized,
+// actionable text instead: their fix is not "wait and retry the
+// unlock", and replacing the reason hides the exact chmod or
+// config edit the operator needs.
+func vaultSourceFailure(reason string) bool {
+	// Classify by the producer prefix, never by an occurrence of
+	// the keyring-entry phrase inside the payload: command argv and
+	// keyring keys are operator-controlled, and a broker named
+	// "vault password keyring entry" must not exempt itself from
+	// masking.
+	const cmdMarker = "vault password command"
+	const keyringMarker = "vault password keyring"
+	cmdAt := strings.Index(reason, cmdMarker)
+	krAt := strings.Index(reason, keyringMarker)
+	switch {
+	case cmdAt >= 0 && (krAt < 0 || cmdAt < krAt):
+		return true
+	case krAt < 0:
+		return false
+	}
+	// Missing/empty entry are the only keyring CONFIGURATION forms:
+	// keep their sanitized actionable text (the fix is storing the
+	// entry or removing the config key, and a missing entry never
+	// heals on its own). Every runtime failure — locked collection,
+	// Secret Service timeout, context cancellation — must stay
+	// masked even if its error body mentions "entry".
+	rest := reason[krAt+len(keyringMarker):]
+	return !strings.HasPrefix(rest, " entry ")
+}
+
+// disabledPluginText renders the canonical disabled-plugin message.
+// Vault password source failures are masked entirely (see
+// vaultFailureText); every other reason is already sanitized by
+// disablePlugin.
+func disabledPluginText(plugName, reason string, mayNameDependency func(string) bool) string {
+	if vaultSourceFailure(reason) {
+		return vaultFailureText(plugName, reason, mayNameDependency)
+	}
+	return fmt.Sprintf("plugin %s is disabled: %s", plugName, reason)
+}
+
+// coldStartFailureText renders the client-visible text for a failed
+// cold start. It never returns the raw error chain (it can carry
+// broker argv, stderr, and host paths): a plugin disabled by the
+// failure surfaces the identical sanitized reason as every other
+// path, and abandonment or shutdown mean the start is still in
+// flight or the server is going away — neither is a plugin defect.
+func coldStartFailureText(ctx context.Context, srv *mcpserver.MCPServer, auditor *audit.Logger, mgr *plugin.Manager, plugName string, err error) string {
+	mayName := func(dep string) bool { return profileSeesPlugin(ctx, srv, mgr, dep) }
+	if errors.Is(err, plugin.ErrColdStartAbandoned) || errors.Is(err, plugin.ErrShuttingDown) {
+		return fmt.Sprintf("plugin %s is still starting, try again shortly", plugName)
+	}
+	if dp, ok := disabledPlugin(mgr, plugName); ok {
+		return disabledPluginText(plugName, auditor.ScrubErrorText(dp.Reason), mayName)
+	}
+	// Failures that did not disable this plugin (e.g. a dependency
+	// chain): sanitize the chain the same way disable reasons are
+	// sanitized, and mask vault password failures the same way.
+	msg := mgr.SanitizeError(err.Error())
+	if vaultSourceFailure(msg) {
+		return vaultFailureText(plugName, msg, mayName)
+	}
+	return fmt.Sprintf("plugin %s failed to start: %s", plugName, msg)
+}
+
+// eligibleTool carries the artifacts both registration and the
+// discovery index need for a tool that passed the manifest-local
+// eligibility checks.
+type eligibleTool struct {
+	tool       mcp.Tool
+	schemaJSON []byte
+	validator  *plugin.CompiledSchema
+}
+
+// checkToolEligible applies the manifest-local eligibility policy
+// shared by tool registration and the discovery index: the read-only
+// filter, reserved-name exclusion, schema construction, and
+// parameter-schema compilation. Both surfaces must apply it, or
+// tool_search advertises tools that tools/call cannot serve (the
+// index and the registered surface must agree). ok=false is a policy
+// skip; err is a tool that cannot be registered at all.
+func checkToolEligible(toolDef plugin.ToolDef, progressive, readOnly bool) (eligibleTool, bool, error) {
+	if readOnly && !toolDef.IsReadOnly() {
+		return eligibleTool{}, false, nil
+	}
+	if excludedTools[toolDef.Name] {
+		return eligibleTool{}, false, nil
+	}
+	tool, schemaJSON, err := buildMCPTool(toolDef, progressive)
+	if err != nil {
+		return eligibleTool{}, false, err
+	}
+	validator, err := plugin.CompileParamsSchema(toolDef.Name, toolDef)
+	if err != nil {
+		return eligibleTool{}, false, err
+	}
+	return eligibleTool{tool: tool, schemaJSON: schemaJSON, validator: validator}, true, nil
+}
+
 func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 	progressive := deps.cfg.Tools.Discovery == "progressive"
 	readOnly := deps.cfg.ReadOnly
@@ -353,28 +590,22 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 
 	var skipped, unvalidated int
 	for _, toolDef := range manifest.Tools {
-		if readOnly && !toolDef.IsReadOnly() {
-			skipped++
-			continue
-		}
-
 		toolName := toolDef.Name
 		plugName := manifest.Name
 		declaredTop, declaredItems := declaredSchemaFromParams(toolDef.Params)
 		declaredHash := declaredSchemaHash(toolDef)
 
-		if excludedTools[toolName] {
-			log.Printf("WARNING: tool %q from plugin %q skipped: reserved management tool name", toolName, plugName)
+		elig, ok, eligErr := checkToolEligible(toolDef, progressive, readOnly)
+		if !ok {
+			if eligErr != nil {
+				log.Printf("[%s] %v — tool disabled", plugName, eligErr)
+			} else if excludedTools[toolName] {
+				log.Printf("WARNING: tool %q from plugin %q skipped: reserved management tool name", toolName, plugName)
+			}
 			skipped++
 			continue
 		}
-
-		tool, schemaJSON, err := buildMCPTool(toolDef, progressive)
-		if err != nil {
-			log.Printf("WARNING: tool %q from plugin %q skipped: %v", toolName, plugName, err)
-			skipped++
-			continue
-		}
+		tool, schemaJSON, validator := elig.tool, elig.schemaJSON, elig.validator
 		if manifest.IsUserPlugin {
 			tool.Description = "[user plugin] " + sanitizeContent(tool.Description)
 		}
@@ -392,12 +623,6 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 		rateLimiter := deps.rateLimiter
 		framer := deps.framer
 
-		validator, err := plugin.CompileParamsSchema(toolName, toolDef)
-		if err != nil {
-			log.Printf("[%s] %v — tool disabled", plugName, err)
-			skipped++
-			continue
-		}
 		if validator == nil {
 			unvalidated++
 		}
@@ -456,14 +681,81 @@ func registerPluginTools(deps *serverDeps, manifest *plugin.Manifest) {
 				return frameErrorResult("tool not available"), nil
 			}
 			if handle == nil {
-				if mgr.IsLoading() {
-					outputText = fmt.Sprintf("plugin for tool %s is still loading, try again shortly", toolName)
-				} else {
-					outputText = fmt.Sprintf("plugin for tool %s not loaded", toolName)
+				// A disabled plugin surfaces its reason — including
+				// mid-session disables — and is never cold-retried.
+				if dp, ok := disabledPlugin(mgr, plugName); ok {
+					outputText = disabledPluginText(plugName, auditor.ScrubErrorText(dp.Reason),
+						func(dep string) bool { return profileSeesPlugin(ctx, srv, mgr, dep) })
+					isErr = true
+					errMsg = outputText
+					return frameErrorResult(outputText), nil
 				}
-				isErr = true
-				errMsg = outputText
-				return frameErrorResult(outputText), nil
+				// Cold plugin under lazy start: bring it up now.
+				// Concurrent callers join the same start; the start
+				// is bounded by the plugin and vault password
+				// timeouts. Retry without a restart is pointless
+				// after a failure (the disable reason applies).
+				if plugName != "" && mgr.IsCold(plugName) {
+					sendColdStartProgress(ctx, srv, req, 0,
+						"starting plugin "+plugName+" (cold start — may require the vault password unlock)")
+					err := mgr.StartCold(ctx, plugName)
+					if err == nil {
+						sendColdStartProgress(ctx, srv, req, 1, "plugin "+plugName+" started")
+						// Registration refresh is scoped to this
+						// caller's plugin; dependencies the walk
+						// brought up refresh on their own first
+						// dispatch. Resource registration is owned
+						// by the manager's completion hook (see
+						// New): it fires for every brought-up
+						// plugin, not just this caller's
+						// synchronous success.
+						refreshPluginRegistration(deps)
+						// Single re-dispatch after the start. The re-dispatch
+						// re-applies the owner check above: a concurrent reload
+						// may have moved the tool to another plugin while it
+						// started, and this closure's policy (validator, access
+						// rules, profile filter) only authorizes plugName.
+						// plugName itself is never reassigned: it is captured at
+						// registration and shared by every call through this
+						// handler.
+						actualPlugin, handle = mgr.CallTool(ctx, toolName)
+						if actualPlugin != "" && actualPlugin != plugName {
+							return frameErrorResult("tool not available"), nil
+						}
+					} else {
+						sendColdStartProgress(ctx, srv, req, 1, "plugin "+plugName+" failed to start")
+						log.Printf("[%s] cold start failed: %v", plugName, err)
+						// The start disabled the plugin (or left it
+						// cold): its registrations must reflect the
+						// new state before the failure text replies.
+						refreshPluginRegistration(deps)
+						// Never the raw error chain — it can carry broker
+						// argv, stderr, and host paths.
+						outputText = coldStartFailureText(ctx, srv, auditor, mgr, plugName, err)
+						isErr = true
+						errMsg = outputText
+						return frameErrorResult(outputText), nil
+					}
+				}
+				if handle == nil {
+					// A concurrent start may have disabled the plugin
+					// between the pre-check and the re-dispatch.
+					if dp, ok := disabledPlugin(mgr, plugName); ok {
+						outputText = disabledPluginText(plugName, auditor.ScrubErrorText(dp.Reason),
+							func(dep string) bool { return profileSeesPlugin(ctx, srv, mgr, dep) })
+						isErr = true
+						errMsg = outputText
+						return frameErrorResult(outputText), nil
+					}
+					if mgr.IsLoading() {
+						outputText = fmt.Sprintf("plugin for tool %s is still loading, try again shortly", toolName)
+					} else {
+						outputText = fmt.Sprintf("plugin for tool %s not loaded", toolName)
+					}
+					isErr = true
+					errMsg = outputText
+					return frameErrorResult(outputText), nil
+				}
 			}
 
 			params, err := json.Marshal(req.GetArguments())
@@ -598,7 +890,25 @@ func buildMCPTool(def plugin.ToolDef, progressive bool) (mcp.Tool, []byte, error
 	return tool, schemaJSON, nil
 }
 
-func registerDisabledPluginTools(srv *mcpserver.MCPServer, disabled map[string]plugin.DisabledPlugin, progressive bool, readOnly bool, auditor *audit.Logger, toolOwners *ToolOwnerMap) {
+// profileSeesPlugin reports whether the caller's profile may see the
+// plugin at all — any allowed tool, or a registered resource. A nil
+// profile (stdio without profiles) sees everything.
+func profileSeesPlugin(ctx context.Context, srv *mcpserver.MCPServer, mgr *plugin.Manager, name string) bool {
+	filter := profile.FilterFromContext(ctx)
+	if filter == nil {
+		return true
+	}
+	manifest, ok := mgr.Manifests()[name]
+	if !ok {
+		return false
+	}
+	if profileAllowsPluginTool(filter, manifest) {
+		return true
+	}
+	return pluginHasRegisteredResource(manifest, mgr, srv.ListResources())
+}
+
+func registerDisabledPluginTools(srv *mcpserver.MCPServer, mgr *plugin.Manager, disabled map[string]plugin.DisabledPlugin, progressive bool, readOnly bool, auditor *audit.Logger, toolOwners *ToolOwnerMap) {
 	for _, dp := range disabled {
 		pluginName := dp.Name
 		for _, toolDef := range dp.Manifest.Tools {
@@ -619,15 +929,36 @@ func registerDisabledPluginTools(srv *mcpserver.MCPServer, disabled map[string]p
 			if dp.Manifest.IsUserPlugin {
 				prefix = "[DISABLED] [user plugin]"
 			}
-			// The reason is often error text written by the plugin
-			// handler (init, list_resources), so scrub secrets before it
-			// reaches the description or the stub's call result.
+			// Vault password source failures are masked (see
+			// vaultFailureText): the verbatim reason teaches the model
+			// to run the broker itself, and it stays in the server log.
+			// For every other reason the text is often written by the
+			// plugin handler (init, list_resources), so scrub secrets
+			// before it reaches the description or the stub's call
+			// result.
 			reason := auditor.ScrubErrorText(dp.Reason)
-			tool.Description = fmt.Sprintf(
-				"%s %s — after fixing, run plugin_reload(name=\"%s\") to enable.\n\n---\n\n%s",
-				prefix, sanitizeContent(reason), pluginName, sanitizeContent(toolDef.Description),
-			)
-
+			vaultFailure := vaultSourceFailure(dp.Reason)
+			// Static registration cannot know the caller's profile:
+			// keep the dependency nameless in the description (a
+			// profile that cannot see it must not learn its name).
+			// The call result re-renders per caller below.
+			if vaultFailure {
+				// Vault failures carry their own reload guidance (see
+				// vaultFailureText); the generic suffix would duplicate
+				// it.
+				reason = strings.TrimPrefix(
+					vaultFailureText(pluginName, dp.Reason, func(string) bool { return false }),
+					fmt.Sprintf("plugin %s is disabled: ", pluginName))
+				tool.Description = fmt.Sprintf(
+					"%s %s\n\n---\n\n%s",
+					prefix, sanitizeContent(reason), sanitizeContent(toolDef.Description),
+				)
+			} else {
+				tool.Description = fmt.Sprintf(
+					"%s %s — after fixing, run plugin_reload(name=\"%s\") to enable.\n\n---\n\n%s",
+					prefix, sanitizeContent(reason), pluginName, sanitizeContent(toolDef.Description),
+				)
+			}
 			name := pluginName
 
 			// Recording ownership also makes profile allow/deny rules that
@@ -638,6 +969,24 @@ func registerDisabledPluginTools(srv *mcpserver.MCPServer, disabled map[string]p
 			handler := func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				if filter := profile.FilterFromContext(ctx); filter != nil && !filter.IsAllowed(pluginName, toolDef.Name) {
 					return frameErrorResult("tool not available"), nil
+				}
+				// The vault text carries its own reload guidance
+				// (see vaultFailureText); the generic suffix would
+				// duplicate it — and contradict it in the
+				// budget-exhausted state, where the embedded text
+				// says restart and the suffix would say reload.
+				if vaultFailure {
+					// Per-caller rendering: name the dependency only
+					// when this profile can see it.
+					if dep, ok := dependencyFromDisabledReason(dp.Reason); ok {
+						if !profileSeesPlugin(ctx, srv, mgr, dep) {
+							return frameErrorResult("[DISABLED] " + reason), nil
+						}
+						return frameErrorResult("[DISABLED] " + strings.TrimPrefix(
+							vaultFailureText(pluginName, dp.Reason, func(string) bool { return true }),
+							fmt.Sprintf("plugin %s is disabled: ", pluginName))), nil
+					}
+					return frameErrorResult("[DISABLED] " + reason), nil
 				}
 				return frameErrorResult(fmt.Sprintf(
 					"[DISABLED] %s\n\nAfter fixing, run: plugin_reload(name=\"%s\")",
@@ -664,7 +1013,7 @@ func registerManagementTools(deps *serverDeps) {
 	// plugin_list: list all plugins and their status
 	srv.AddTool(
 		mcp.NewTool("plugin_list",
-			mcp.WithDescription("List all plugins and their status (loaded, disabled)"),
+			mcp.WithDescription("List all plugins and their status (loaded, cold, disabled)"),
 		),
 		func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			var plugins []map[string]any
@@ -701,11 +1050,36 @@ func registerManagementTools(deps *serverDeps) {
 
 				if dp, ok := disabled[name]; ok {
 					plugins = append(plugins, map[string]any{
-						"name":             name,
-						"status":           "disabled",
-						"reason":           auditor.ScrubErrorText(dp.Reason),
+						"name":   name,
+						"status": "disabled",
+						"reason": disabledPluginText(name, auditor.ScrubErrorText(dp.Reason), func(dep string) bool {
+							if filter == nil {
+								return true
+							}
+							depManifest, ok := mgr.Manifests()[dep]
+							if !ok {
+								return false
+							}
+							return profileAllowsPluginTool(filter, depManifest) ||
+								pluginHasRegisteredResource(depManifest, mgr, registeredResources)
+						}),
 						"credential_group": manifest.CredentialGroup,
 						"tools":            total,
+					})
+					continue
+				}
+
+				if mgr.IsCold(name) {
+					plugins = append(plugins, map[string]any{
+						"name":             name,
+						"status":           "cold",
+						"credential_group": manifest.CredentialGroup,
+						"version":          manifest.Version,
+						"description":      manifest.Description,
+						"execution":        manifest.Execution,
+						"tools":            total,
+						"primary":          primaryCount,
+						"deferred":         deferredCount,
 					})
 					continue
 				}
@@ -759,8 +1133,29 @@ func registerManagementTools(deps *serverDeps) {
 					return frameErrorResult(fmt.Sprintf("invalid plugin name: %v", err)), nil
 				}
 				if err := ReloadPlugin(ctx, srv, mgr, cfg, name, index, collector, auditor, rateLimiter, framer, toolOwners); err != nil {
-					errText := auditor.ScrubErrorText(err.Error())
-					return frameErrorResult(errText), nil
+					// Cold-plugin reloads are a deliberate no-op, not
+					// failures: reply with what actually happened —
+					// an affirmative "reloaded" here would steer the
+					// model away from the first tool call that
+					// actually starts the plugin.
+					if errors.Is(err, plugin.ErrPluginCold) {
+						return sanitizedTextResult(fmt.Sprintf("plugin %s is cold (lazy start); nothing to reload", name)), nil
+					}
+					if errors.Is(err, plugin.ErrPluginStarting) {
+						return sanitizedTextResult(fmt.Sprintf("plugin %s is still starting, try again shortly", name)), nil
+					}
+					log.Printf("[server] plugin_reload %s failed: %v", name, err)
+					// Never the raw error chain back to the model: vault
+					// failure text points the model at this tool, so an
+					// unmasked reply would hand it the broker argv, stderr,
+					// and host paths right back. Sanitize first, then mask
+					// vault failures the same way the dispatch path does.
+					msg := mgr.SanitizeError(err.Error())
+					if vaultSourceFailure(msg) {
+						return frameErrorResult(vaultFailureText(name, msg,
+							func(dep string) bool { return profileSeesPlugin(ctx, srv, mgr, dep) })), nil
+					}
+					return frameErrorResult(auditor.ScrubErrorText(msg)), nil
 				}
 				return sanitizedTextResult(fmt.Sprintf("plugin %s reloaded", name)), nil
 			},
@@ -989,7 +1384,7 @@ func ReloadPlugin(ctx context.Context, srv *mcpserver.MCPServer, mgr *plugin.Man
 	// so checking manifests first would skip the disabled branch.
 	if dp, ok := mgr.DisabledPlugins()[name]; ok {
 		single := map[string]plugin.DisabledPlugin{name: dp}
-		registerDisabledPluginTools(srv, single, progressive, cfg.ReadOnly, auditor, toolOwners)
+		registerDisabledPluginTools(srv, mgr, single, progressive, cfg.ReadOnly, auditor, toolOwners)
 	} else if manifest, ok := mgr.Manifests()[name]; ok {
 		registerPluginTools(deps, manifest)
 		registerPluginContextResources(srv, manifest, collector)
@@ -1029,11 +1424,83 @@ func ReloadPlugin(ctx context.Context, srv *mcpserver.MCPServer, mgr *plugin.Man
 
 	// Rebuild tool index and re-register tool_search so the
 	// CategorySummary reflects the reloaded manifest.
-	index.Rebuild(mgr)
-	srv.DeleteTools("tool_search")
-	registerToolSearch(srv, index, deps.cfg.Security.ToolSearchExcludeWriteEnabled())
+	rebuildToolSearch(srv, index, mgr, deps.cfg.Security.ToolSearchExcludeWriteEnabled())
 
 	return nil
+}
+
+// rebuildToolSearch rebuilds the tool index and re-registers
+// tool_search — its CategorySummary is baked into the tool
+// description at registration, so any state change that affects
+// which tools exist (stubs replacing normal registrations, plugins
+// loading or disabling) must refresh both. Shared by the
+// cold-start completion path and the startup reconciliation so the
+// rebuild logic exists in one place.
+func rebuildToolSearch(srv *mcpserver.MCPServer, index *ToolIndex, mgr *plugin.Manager, excludeWrite bool) {
+	if index == nil {
+		return
+	}
+	index.Rebuild(mgr)
+	srv.DeleteTools("tool_search")
+	registerToolSearch(srv, index, excludeWrite)
+}
+
+// stubStaleDisabledTools swaps the normal registrations of
+// every disabled plugin whose tools are still registered normally.
+// A walk that disabled a chain — target and dependents — leaves
+// stale normal registrations for every chain member, so the sweep
+// covers all disabled entries rather than trusting a single name or
+// a per-walk diff (a later walk's failures can strand an earlier
+// walk's dependents). Replacing one manifest tool is enough to
+// detect a stale plugin: stubs and normal registrations share the
+// tool name, and registerDisabledPluginTools rewrites the whole
+// plugin's tool set in place.
+//
+// Caller must hold toolOwners.reloadMu (when toolOwners != nil).
+func stubStaleDisabledTools(srv *mcpserver.MCPServer, mgr *plugin.Manager, cfg *config.Config, auditor *audit.Logger, toolOwners *ToolOwnerMap) {
+	progressive := cfg.Tools.Discovery == "progressive"
+	stale := map[string]plugin.DisabledPlugin{}
+	registered := srv.ListTools()
+	for name, dp := range mgr.DisabledPlugins() {
+		for _, toolDef := range dp.Manifest.Tools {
+			st, ok := registered[toolDef.Name]
+			if !ok || strings.Contains(st.Tool.Description, "[DISABLED]") {
+				continue
+			}
+			stale[name] = dp
+			break
+		}
+	}
+	if len(stale) > 0 {
+		registerDisabledPluginTools(srv, mgr, stale, progressive, cfg.ReadOnly, auditor, toolOwners)
+		for name := range stale {
+			log.Printf("swapped tools for failed plugin %s to [DISABLED] stubs", name)
+		}
+	}
+}
+
+// reconcilePluginRegistrations brings every plugin's registration
+// surfaces in sync with manager state after a cold-start flight (or
+// any out-of-band change): stubs for disabled plugins, then the
+// index and tool_search, rebuilt as one locked reconciliation so a
+// concurrent reload cannot interleave and leave a stale stub over
+// a freshly loaded plugin.
+//
+// Caller must hold toolOwners.reloadMu (when toolOwners != nil).
+func reconcilePluginRegistrations(deps *serverDeps) {
+	stubStaleDisabledTools(deps.srv, deps.mgr, deps.cfg, deps.auditor, deps.toolOwners)
+	rebuildToolSearch(deps.srv, deps.index, deps.mgr, deps.cfg.Security.ToolSearchExcludeWriteEnabled())
+}
+
+// refreshPluginRegistration is the dispatch-path entry point: it
+// reconciles under the same lock the reload paths use, so a cold
+// completion cannot interleave with a reload.
+func refreshPluginRegistration(deps *serverDeps) {
+	if deps.toolOwners != nil {
+		deps.toolOwners.reloadMu.Lock()
+		defer deps.toolOwners.reloadMu.Unlock()
+	}
+	reconcilePluginRegistrations(deps)
 }
 
 // SwapStartFailedTools replaces normally-registered tools with
@@ -1047,30 +1514,22 @@ func SwapStartFailedTools(srv *mcpserver.MCPServer, mgr *plugin.Manager, cfg *co
 		toolOwners.reloadMu.Lock()
 		defer toolOwners.reloadMu.Unlock()
 	}
-	progressive := cfg.Tools.Discovery == "progressive"
+	stubStaleDisabledTools(srv, mgr, cfg, auditor, toolOwners)
+}
 
-	for name, dp := range mgr.DisabledPlugins() {
-		// Only swap tools that are currently registered as normal
-		// (not already [DISABLED]). Check the first tool's description.
-		if len(dp.Manifest.Tools) == 0 {
-			continue
-		}
-		tools := srv.ListTools()
-		firstTool := dp.Manifest.Tools[0].Name
-		st, exists := tools[firstTool]
-		if !exists {
-			continue // not registered (e.g., was disabled before New())
-		}
-		if strings.Contains(st.Tool.Description, "[DISABLED]") {
-			continue // already a stub
-		}
-
-		// Replace normal handlers in place, keeping ownership intact and
-		// avoiding a window where another plugin can claim the freed name.
-		single := map[string]plugin.DisabledPlugin{name: dp}
-		registerDisabledPluginTools(srv, single, progressive, cfg.ReadOnly, auditor, toolOwners)
-		log.Printf("swapped tools for failed plugin %s to [DISABLED] stubs", name)
+// ReconcileStartupRegistrations performs the post-StartPending
+// reconciliation as one locked operation: [DISABLED] stub swaps,
+// plugin resource registration, and the tool index/tool_search
+// rebuild. A cold-start completion cannot interleave with it and
+// republish stale state.
+func ReconcileStartupRegistrations(srv *mcpserver.MCPServer, mgr *plugin.Manager, cfg *config.Config, index *ToolIndex, collector *stats.Collector, auditor *audit.Logger, toolOwners *ToolOwnerMap) {
+	if toolOwners != nil {
+		toolOwners.reloadMu.Lock()
+		defer toolOwners.reloadMu.Unlock()
 	}
+	stubStaleDisabledTools(srv, mgr, cfg, auditor, toolOwners)
+	RegisterPluginResources(srv, mgr, collector)
+	rebuildToolSearch(srv, index, mgr, cfg.Security.ToolSearchExcludeWriteEnabled())
 }
 
 func registerContextResources(srv *mcpserver.MCPServer, mgr *plugin.Manager, collector *stats.Collector) {
