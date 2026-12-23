@@ -1032,9 +1032,11 @@ class TestGetPrReviewCommentsSince:
                 {"repo": "org/repo", "pr_number": 42, "since": "2026-03-26T00:00:00Z"}
             )
             # Fail-whole: page 1 is discarded, no silent partial data.
-            # Shape asserts only -- the exact error text rides the
-            # proxy error envelope (a separate, pre-existing seam).
+            # The transport failure's detail must surface, not a
+            # bare "HTTP 0" -- the walk's spend reporting is useless
+            # if the reason is unnamed.
             assert "error" in result
+            assert "rate limited" in result["error"]
             assert "comments" not in result
 
     def test_mid_loop_failure_keeps_rate_limit_info(self):
@@ -1588,9 +1590,10 @@ class TestGetComments:
             ],
         ):
             result = tools.get_comments({"repo": "org/repo", "issue_number": 10})
-            # Fail-whole: shape asserts only -- the exact error text
-            # depends on the pre-existing proxy error envelope.
+            # Fail-whole: the transport failure's detail must
+            # surface, not a bare "HTTP 0".
             assert "error" in result
+            assert "request failed" in result["error"]
             assert "comments" not in result
 
 
@@ -2095,6 +2098,19 @@ class TestSearch:
 
 
 # --- Rate limit ---
+
+
+class TestHttpErrorDetail:
+    def test_transport_error_detail_shapes(self):
+        # HTTP errors say "message"; transport failures say "error"
+        # -- a plain string or the proxy's error envelope. All three
+        # shapes must reach the caller, not a bare "HTTP 0".
+        assert tools._http_error(429, {"message": "rate limited"}) == {"error": "HTTP 429: rate limited"}
+        assert tools._http_error(0, {"error": "connection refused"}) == {"error": "HTTP 0: connection refused"}
+        envelope = tools._http_error(
+            0, {"error": {"code": "domain_not_allowed", "message": "domain x.com not allowed"}}
+        )
+        assert envelope == {"error": "HTTP 0: domain x.com not allowed"}
 
 
 class TestRateLimit:

@@ -324,10 +324,22 @@ def _fetch_result(key, records, scanned, page_cap, probe_failed, headers, max_re
 
 
 def _http_error(status, body):
-    """Format an HTTP error response."""
+    """Format an HTTP error response.
+
+    HTTP errors carry their detail under "message"; transport
+    failures (status 0) carry it under "error" -- a string or the
+    proxy's error envelope -- so a walk that dies mid-loop says why
+    instead of reporting a bare "HTTP 0".
+    """
     msg = f"HTTP {status}"
     if isinstance(body, dict):
         detail = body.get("message", "")
+        if not detail:
+            error = body.get("error")
+            if isinstance(error, dict):
+                detail = error.get("message", "")
+            elif isinstance(error, str):
+                detail = error
         if detail:
             msg += f": {detail}"
     return {"error": msg}
