@@ -647,7 +647,7 @@ func TestInitSAMLSessionFormFirst(t *testing.T) {
 	client := srv.Client()
 	client.Jar = jar
 
-	err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
 	if err != nil {
 		t.Fatalf("InitSAMLSession failed: %v", err)
 	}
@@ -665,6 +665,106 @@ func TestInitSAMLSessionFormFirst(t *testing.T) {
 	}
 	if !found {
 		t.Error("session cookie not set after SAML init")
+	}
+}
+
+// The SAMLResponse form's action comes from response HTML, so a page on
+// an allowed domain must not be able to aim the POST at a host of its
+// choosing: postSAMLResponseForm validates the action against the
+// allowlist before sending anything.
+func TestPostSAMLResponseFormRejectsUnallowedAction(t *testing.T) {
+	mux := http.NewServeMux()
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	var acsPosts atomic.Int32
+	mux.HandleFunc("/saml/login", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprint(w, `<html><body><form action="https://evil.example.com/acs">
+			<input type="hidden" name="SAMLResponse" value="resp"/>
+		</form></body></html>`)
+	})
+	mux.HandleFunc("/acs", func(_ http.ResponseWriter, _ *http.Request) {
+		acsPosts.Add(1)
+	})
+
+	jar, _ := cookiejar.New(nil)
+	client := srv.Client()
+	client.Jar = jar
+
+	_, err := InitSAMLSession(context.Background(), client, "/saml/login", srv.URL, []string{})
+	if err == nil {
+		t.Fatal("expected error for unallowed SAMLResponse action")
+	}
+	if !strings.Contains(err.Error(), "not in allowed domains") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if acsPosts.Load() != 0 {
+		t.Error("no request must be sent to the unallowed action host")
+	}
+}
+
+func TestInitSAMLSessionResponseFormFirst(t *testing.T) {
+	// RewardZone pattern: the init URL itself comes back (after the
+	// redirect binding round trip at the IdP) as a post-binding
+	// SAMLResponse form aimed at the SP's ACS endpoint, and the ACS
+	// completes with a redirect to /sso/<sessionToken>.
+	var acsPosts atomic.Int32
+	mux := http.NewServeMux()
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	mux.HandleFunc("/saml/login", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprintf(w, `<html><body><form name="saml-post-binding" method="post" action="%s/saml/acs">
+			<input type="hidden" name="SAMLResponse" value="base64encodedresponse"/>
+			<input type="hidden" name="RelayState" value="/"/>
+		</form></body></html>`, srv.URL)
+	})
+
+	mux.HandleFunc("/saml/acs", func(w http.ResponseWriter, r *http.Request) {
+		acsPosts.Add(1)
+		if r.Method != "POST" {
+			t.Errorf("ACS expected POST, got %s", r.Method)
+		}
+		_ = r.ParseForm() //nolint:gosec // test handler, no real request body
+		if r.Form.Get("SAMLResponse") == "" {
+			t.Error("ACS request missing SAMLResponse")
+		}
+		http.SetCookie(w, &http.Cookie{Name: "p2msession", Value: "authenticated", Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+		http.Redirect(w, r, srv.URL+"/so/abc123def456", http.StatusFound)
+	})
+
+	mux.HandleFunc("/so/abc123def456", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body>SPA shell</body></html>`))
+	})
+
+	jar, _ := cookiejar.New(nil)
+	client := srv.Client()
+	client.Jar = jar
+
+	finalURL, err := InitSAMLSession(context.Background(), client, "/saml/login", srv.URL, []string{})
+	if err != nil {
+		t.Fatalf("InitSAMLSession failed: %v", err)
+	}
+	if acsPosts.Load() != 1 {
+		t.Errorf("expected 1 ACS POST, got %d", acsPosts.Load())
+	}
+	if !strings.Contains(finalURL, "/so/abc123def456") {
+		t.Errorf("expected final URL to carry the SP landing path, got %q", finalURL)
+	}
+
+	u, _ := url.Parse(srv.URL)
+	cookies := jar.Cookies(u)
+	found := false
+	for _, c := range cookies {
+		if c.Name == "p2msession" && c.Value == "authenticated" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("session cookie not established in jar")
 	}
 }
 
@@ -700,7 +800,7 @@ func TestInitSAMLSessionRedirectFirst(t *testing.T) {
 	client := srv.Client()
 	client.Jar = jar
 
-	err := InitSAMLSession(context.Background(), client, "/login", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, "/login", srv.URL, []string{})
 	if err != nil {
 		t.Fatalf("InitSAMLSession redirect-first failed: %v", err)
 	}
@@ -720,7 +820,7 @@ func TestInitSAMLSessionNoSAMLContent(t *testing.T) {
 	client := srv.Client()
 	client.Jar = jar
 
-	err := InitSAMLSession(context.Background(), client, "/", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, "/", srv.URL, []string{})
 	if err == nil {
 		t.Fatal("expected error for page with no SAML content")
 	}
@@ -746,7 +846,7 @@ func TestInitSAMLSessionIdPDomainBlocked(t *testing.T) {
 	client := srv.Client()
 	client.Jar = jar
 
-	err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
 	if err == nil {
 		t.Fatal("expected error for blocked IdP domain")
 	}
@@ -801,7 +901,7 @@ func TestInitSAMLSessionFormFirstMultiLeg(t *testing.T) {
 	client := srv.Client()
 	client.Jar = jar
 
-	err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, "/saml.redirect", srv.URL, []string{})
 	if err != nil {
 		t.Fatalf("InitSAMLSession failed: %v", err)
 	}
@@ -840,7 +940,7 @@ func TestInitSAMLSessionAbsoluteURL(t *testing.T) {
 	client.Jar = jar
 
 	// Pass absolute URL instead of relative path
-	err := InitSAMLSession(context.Background(), client, srv.URL+"/saml.redirect", srv.URL, []string{})
+	_, err := InitSAMLSession(context.Background(), client, srv.URL+"/saml.redirect", srv.URL, []string{})
 	if err != nil {
 		t.Fatalf("InitSAMLSession with absolute URL failed: %v", err)
 	}
@@ -1146,6 +1246,68 @@ func TestTrySAMLSSO200WithSAMLForm(t *testing.T) {
 	})
 	if resp.Status != 200 {
 		t.Errorf("status = %d, want 200", resp.Status)
+	}
+	if apiCalls.Load() != 2 {
+		t.Errorf("api calls = %d, want 2 (initial + retry after SSO)", apiCalls.Load())
+	}
+}
+
+// The reactive path can also receive a post-binding SAMLResponse form
+// directly (redirect-first chain: the client followed the 302s to the
+// IdP and back). The SSO completes via postSAMLResponseForm and the
+// idempotent request is retried.
+func TestTrySAMLSSO200WithSAMLResponseForm(t *testing.T) {
+	var apiCalls atomic.Int32
+	var acsPosts atomic.Int32
+	mux := http.NewServeMux()
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	mux.HandleFunc("/api/data", func(w http.ResponseWriter, _ *http.Request) {
+		n := apiCalls.Add(1)
+		if n == 1 {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprintf(w, `<html><body><form name="saml-post-binding" method="post" action="%s/acs">
+				<input type="hidden" name="SAMLResponse" value="resp"/>
+				<input type="hidden" name="RelayState" value="/"/>
+			</form></body></html>`, srv.URL)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"data":"ok"}`)
+	})
+	mux.HandleFunc("/acs", func(w http.ResponseWriter, r *http.Request) {
+		acsPosts.Add(1)
+		if r.Method != "POST" {
+			t.Errorf("ACS method = %s, want POST", r.Method)
+		}
+		_ = r.ParseForm() //nolint:gosec // test handler
+		if r.Form.Get("SAMLResponse") == "" {
+			t.Error("ACS request missing SAMLResponse")
+		}
+		http.SetCookie(w, &http.Cookie{Name: "session", Value: "minted", Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+		w.WriteHeader(200)
+	})
+
+	jar, _ := cookiejar.New(nil)
+	client := srv.Client()
+	client.Jar = jar
+
+	p := newTestProxy(client)
+	pa := testPluginAuth(srv.URL)
+	pa.Client = client
+	pa.IsKerberos = true
+	p.RegisterPlugin("test200resp", pa)
+
+	resp := p.Execute(context.Background(), "test200resp", protocol.Message{
+		ID: "req-200samlresp", Type: protocol.TypeHTTPRequest,
+		Method: "GET", Path: "/api/data",
+	})
+	if resp.Status != 200 {
+		t.Errorf("status = %d, want 200", resp.Status)
+	}
+	if acsPosts.Load() != 1 {
+		t.Errorf("ACS POSTs = %d, want 1", acsPosts.Load())
 	}
 	if apiCalls.Load() != 2 {
 		t.Errorf("api calls = %d, want 2 (initial + retry after SSO)", apiCalls.Load())

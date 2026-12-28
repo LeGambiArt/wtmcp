@@ -497,7 +497,14 @@ func (p *Proxy) trySAMLSSO(ctx context.Context, pluginName string, pa *PluginAut
 	respBase := resp.Request.URL.String()
 	action, formData, ok := parseSAMLForm(body, respBase)
 	if ok && formData.Get("SAMLRequest") != "" {
-		err := followSAMLFormChain(ctx, client, action, formData, baseURL, pa.AllowedDomains)
+		_, err := followSAMLFormChain(ctx, client, action, formData, baseURL, pa.AllowedDomains)
+		ssoOK = (err == nil)
+	}
+	if !ssoOK && ok && formData.Get("SAMLResponse") != "" {
+		// The request followed redirects to the IdP and came back as a
+		// post-binding SAMLResponse form (e.g. RewardZone /saml/login with
+		// the IdP session already established by saml_init).
+		_, err := postSAMLResponseForm(ctx, client, action, formData, baseURL, pa.AllowedDomains, respBase)
 		ssoOK = (err == nil)
 	}
 	if !ssoOK {
@@ -580,33 +587,36 @@ func (p *Proxy) handleReactiveSAML(ctx context.Context, pa *PluginAuth, resp *ht
 // flow. It GETs initURL, detects whether the response contains a
 // SAML form (form-first pattern) or a redirect (redirect-first
 // pattern), and follows the chain to establish session cookies in
-// the client's jar.
-func InitSAMLSession(ctx context.Context, client *http.Client, initURL, baseURL string, allowedDomains []string) error {
+// the client's jar. It returns the final URL of the completed flow
+// (e.g. the SP's /sso/<sessionToken> landing), or "" when the flow
+// does not expose one, so callers can hand SP-specific tokens to the
+// plugin's app-level login exchange.
+func InitSAMLSession(ctx context.Context, client *http.Client, initURL, baseURL string, allowedDomains []string) (string, error) {
 	fullURL := initURL
 	if strings.HasPrefix(initURL, "/") {
 		fullURL = strings.TrimRight(baseURL, "/") + initURL
 	}
 
 	if !isDomainAllowedForSSO(fullURL, baseURL, allowedDomains) {
-		return fmt.Errorf("saml_init URL %q not in allowed domains", fullURL)
+		return "", fmt.Errorf("saml_init URL %q not in allowed domains", fullURL)
 	}
 
 	safeClient := safeRedirectClient(client, baseURL, allowedDomains)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", fullURL, nil)
 	if err != nil {
-		return fmt.Errorf("build request for %s: %w", fullURL, err)
+		return "", fmt.Errorf("build request for %s: %w", fullURL, err)
 	}
 	setSAMLHeaders(req, "")
 
 	resp, err := safeClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("GET %s: %w", fullURL, err)
+		return "", fmt.Errorf("GET %s: %w", fullURL, err)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, samlInitBodyLimit))
 	resp.Body.Close() //nolint:errcheck,gosec
 	if err != nil {
-		return fmt.Errorf("read response from %s: %w", fullURL, err)
+		return "", fmt.Errorf("read response from %s: %w", fullURL, err)
 	}
 
 	respBase := resp.Request.URL.String()
@@ -615,67 +625,88 @@ func InitSAMLSession(ctx context.Context, client *http.Client, initURL, baseURL 
 		return followSAMLFormChain(ctx, client, action, formData, baseURL, allowedDomains)
 	}
 
-	if handleSAMLSSO(ctx, client, body, baseURL, allowedDomains) {
-		return nil
+	// Redirect-binding request (GET /saml/login -> IdP with SAMLRequest in
+	// the query) can come back from the IdP as a post-binding response: a
+	// form with SAMLResponse aimed at the SP's ACS endpoint. RewardZone
+	// works this way once the IdP has authenticated via Kerberos.
+	if ok && formData.Get("SAMLResponse") != "" {
+		return postSAMLResponseForm(ctx, client, action, formData, baseURL, allowedDomains, respBase)
 	}
 
-	return fmt.Errorf("no SAML form or redirect found at %s (status %d)", fullURL, resp.StatusCode)
+	if handleSAMLSSO(ctx, client, body, baseURL, allowedDomains) {
+		return respBase, nil
+	}
+
+	return "", fmt.Errorf("no SAML form or redirect found at %s (status %d)", fullURL, resp.StatusCode)
 }
 
 // followSAMLFormChain handles the form-first SAML pattern:
 //  1. POST SAMLRequest to the IdP (form action URL)
 //  2. Parse SAMLResponse from IdP response
 //  3. POST SAMLResponse back to the origin server
-func followSAMLFormChain(ctx context.Context, client *http.Client, idpURL string, formData url.Values, baseURL string, allowedDomains []string) error {
+func followSAMLFormChain(ctx context.Context, client *http.Client, idpURL string, formData url.Values, baseURL string, allowedDomains []string) (string, error) {
 	if !isDomainAllowedForSSO(idpURL, baseURL, allowedDomains) {
-		return fmt.Errorf("IdP URL %q not in allowed domains", idpURL)
+		return "", fmt.Errorf("IdP URL %q not in allowed domains", idpURL)
 	}
 
 	safeClient := safeRedirectClient(client, baseURL, allowedDomains)
 
 	idpReq, err := http.NewRequestWithContext(ctx, "POST", idpURL, strings.NewReader(formData.Encode()))
 	if err != nil {
-		return fmt.Errorf("build IdP request: %w", err)
+		return "", fmt.Errorf("build IdP request: %w", err)
 	}
 	idpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	setSAMLHeaders(idpReq, "")
 
 	idpResp, err := safeClient.Do(idpReq)
 	if err != nil {
-		return fmt.Errorf("IdP request failed: %w", err)
+		return "", fmt.Errorf("IdP request failed: %w", err)
 	}
 	idpBody, err := io.ReadAll(io.LimitReader(idpResp.Body, samlInitBodyLimit))
 	idpResp.Body.Close() //nolint:errcheck,gosec
 	if err != nil {
-		return fmt.Errorf("read IdP response: %w", err)
+		return "", fmt.Errorf("read IdP response: %w", err)
 	}
 
 	idpBase := idpResp.Request.URL.String()
 	respAction, respFormData, ok := parseSAMLForm(idpBody, idpBase)
 	if !ok || respFormData.Get("SAMLResponse") == "" {
-		return fmt.Errorf("no SAMLResponse in IdP response (status %d)", idpResp.StatusCode)
+		return "", fmt.Errorf("no SAMLResponse in IdP response (status %d)", idpResp.StatusCode)
 	}
 
-	if !isDomainAllowedForSSO(respAction, baseURL, allowedDomains) {
-		return fmt.Errorf("SAMLResponse action %q not in allowed domains", respAction)
+	return postSAMLResponseForm(ctx, client, respAction, respFormData, baseURL, allowedDomains, idpBase)
+}
+
+// postSAMLResponseForm POSTs a SAMLResponse form (post binding) to the
+// SP's ACS endpoint and follows any post-ACS auto-submit chain, which
+// completes session establishment in the shared cookie jar.
+func postSAMLResponseForm(ctx context.Context, client *http.Client, action string, formData url.Values, baseURL string, allowedDomains []string, refererBase string) (string, error) {
+	// The action comes from response HTML, so it is attacker-controllable:
+	// a page on an allowed domain must not be able to aim the POST (and
+	// the SPNEGO round tripper's Negotiate token) at a host of its
+	// choosing. Every caller goes through this check.
+	if !isDomainAllowedForSSO(action, baseURL, allowedDomains) {
+		return "", fmt.Errorf("SAMLResponse action %q not in allowed domains", action)
 	}
 
-	finalReq, err := http.NewRequestWithContext(ctx, "POST", respAction, strings.NewReader(respFormData.Encode()))
+	safeClient := safeRedirectClient(client, baseURL, allowedDomains)
+
+	finalReq, err := http.NewRequestWithContext(ctx, "POST", action, strings.NewReader(formData.Encode()))
 	if err != nil {
-		return fmt.Errorf("build final SAML request: %w", err)
+		return "", fmt.Errorf("build final SAML request: %w", err)
 	}
 	finalReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	setSAMLHeaders(finalReq, idpBase)
+	setSAMLHeaders(finalReq, refererBase)
 
 	finalResp, err := safeClient.Do(finalReq)
 	if err != nil {
-		return fmt.Errorf("final SAML POST failed: %w", err)
+		return "", fmt.Errorf("final SAML POST failed: %w", err)
 	}
 	finalBody, _ := io.ReadAll(io.LimitReader(finalResp.Body, samlInitBodyLimit))
 	finalResp.Body.Close() //nolint:errcheck,gosec
 
 	if finalResp.StatusCode < 200 || finalResp.StatusCode >= 400 {
-		return fmt.Errorf("final SAML POST returned status %d", finalResp.StatusCode)
+		return "", fmt.Errorf("final SAML POST returned status %d", finalResp.StatusCode)
 	}
 
 	if legs := followSAMLChain(ctx, safeClient, finalBody, finalResp.Request.URL.String(), baseURL, allowedDomains); legs > 0 {
@@ -683,5 +714,5 @@ func followSAMLFormChain(ctx context.Context, client *http.Client, idpURL string
 	} else {
 		log.Printf("proxy: saml: proactive SSO login completed")
 	}
-	return nil
+	return finalResp.Request.URL.String(), nil
 }

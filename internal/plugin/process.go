@@ -199,10 +199,11 @@ func (p *Process) doInit(ctx context.Context) error {
 
 	id := p.Transport.GenerateID("init")
 
-	// Register a read-only lifecycle context so HTTP requests made
-	// during init (e.g., Jira's _detect_cloud, GitHub's _discover_
-	// username) can pass the parent_id lookup.
-	lifecycleCtx := proxy.WithToolAccess(initCtx, "read")
+	// Register a lifecycle context so HTTP requests made during init
+	// (e.g., Jira's _detect_cloud, GitHub's _discover_ username, and
+	// SAML/Keycloak login flows that POST forms) can pass the parent_id
+	// lookup. Init uses "write" access: SAML auth flows need POST.
+	lifecycleCtx := proxy.WithToolAccess(initCtx, "write")
 	p.Transport.SetToolContext(id, &lifecycleCtx)
 	defer p.Transport.ClearToolContext(id)
 
