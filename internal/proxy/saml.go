@@ -497,7 +497,7 @@ func (p *Proxy) trySAMLSSO(ctx context.Context, pluginName string, pa *PluginAut
 	respBase := resp.Request.URL.String()
 	action, formData, ok := parseSAMLForm(body, respBase)
 	if ok && formData.Get("SAMLRequest") != "" {
-		err := followSAMLFormChain(ctx, client, action, formData, baseURL, pa.AllowedDomains)
+		_, err := followSAMLFormChain(ctx, client, action, formData, baseURL, pa.AllowedDomains)
 		ssoOK = (err == nil)
 	}
 	if !ssoOK && ok && formData.Get("SAMLResponse") != "" {
@@ -622,10 +622,7 @@ func InitSAMLSession(ctx context.Context, client *http.Client, initURL, baseURL 
 	respBase := resp.Request.URL.String()
 	action, formData, ok := parseSAMLForm(body, respBase)
 	if ok && formData.Get("SAMLRequest") != "" {
-		if err := followSAMLFormChain(ctx, client, action, formData, baseURL, allowedDomains); err != nil {
-			return "", err
-		}
-		return "", nil
+		return followSAMLFormChain(ctx, client, action, formData, baseURL, allowedDomains)
 	}
 
 	// Redirect-binding request (GET /saml/login -> IdP with SAMLRequest in
@@ -647,48 +644,51 @@ func InitSAMLSession(ctx context.Context, client *http.Client, initURL, baseURL 
 //  1. POST SAMLRequest to the IdP (form action URL)
 //  2. Parse SAMLResponse from IdP response
 //  3. POST SAMLResponse back to the origin server
-func followSAMLFormChain(ctx context.Context, client *http.Client, idpURL string, formData url.Values, baseURL string, allowedDomains []string) error {
+func followSAMLFormChain(ctx context.Context, client *http.Client, idpURL string, formData url.Values, baseURL string, allowedDomains []string) (string, error) {
 	if !isDomainAllowedForSSO(idpURL, baseURL, allowedDomains) {
-		return fmt.Errorf("IdP URL %q not in allowed domains", idpURL)
+		return "", fmt.Errorf("IdP URL %q not in allowed domains", idpURL)
 	}
 
 	safeClient := safeRedirectClient(client, baseURL, allowedDomains)
 
 	idpReq, err := http.NewRequestWithContext(ctx, "POST", idpURL, strings.NewReader(formData.Encode()))
 	if err != nil {
-		return fmt.Errorf("build IdP request: %w", err)
+		return "", fmt.Errorf("build IdP request: %w", err)
 	}
 	idpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	setSAMLHeaders(idpReq, "")
 
 	idpResp, err := safeClient.Do(idpReq)
 	if err != nil {
-		return fmt.Errorf("IdP request failed: %w", err)
+		return "", fmt.Errorf("IdP request failed: %w", err)
 	}
 	idpBody, err := io.ReadAll(io.LimitReader(idpResp.Body, samlInitBodyLimit))
 	idpResp.Body.Close() //nolint:errcheck,gosec
 	if err != nil {
-		return fmt.Errorf("read IdP response: %w", err)
+		return "", fmt.Errorf("read IdP response: %w", err)
 	}
 
 	idpBase := idpResp.Request.URL.String()
 	respAction, respFormData, ok := parseSAMLForm(idpBody, idpBase)
 	if !ok || respFormData.Get("SAMLResponse") == "" {
-		return fmt.Errorf("no SAMLResponse in IdP response (status %d)", idpResp.StatusCode)
+		return "", fmt.Errorf("no SAMLResponse in IdP response (status %d)", idpResp.StatusCode)
 	}
 
-	if !isDomainAllowedForSSO(respAction, baseURL, allowedDomains) {
-		return fmt.Errorf("SAMLResponse action %q not in allowed domains", respAction)
-	}
-
-	_, err = postSAMLResponseForm(ctx, client, respAction, respFormData, baseURL, allowedDomains, idpBase)
-	return err
+	return postSAMLResponseForm(ctx, client, respAction, respFormData, baseURL, allowedDomains, idpBase)
 }
 
 // postSAMLResponseForm POSTs a SAMLResponse form (post binding) to the
 // SP's ACS endpoint and follows any post-ACS auto-submit chain, which
 // completes session establishment in the shared cookie jar.
 func postSAMLResponseForm(ctx context.Context, client *http.Client, action string, formData url.Values, baseURL string, allowedDomains []string, refererBase string) (string, error) {
+	// The action comes from response HTML, so it is attacker-controllable:
+	// a page on an allowed domain must not be able to aim the POST (and
+	// the SPNEGO round tripper's Negotiate token) at a host of its
+	// choosing. Every caller goes through this check.
+	if !isDomainAllowedForSSO(action, baseURL, allowedDomains) {
+		return "", fmt.Errorf("SAMLResponse action %q not in allowed domains", action)
+	}
+
 	safeClient := safeRedirectClient(client, baseURL, allowedDomains)
 
 	finalReq, err := http.NewRequestWithContext(ctx, "POST", action, strings.NewReader(formData.Encode()))

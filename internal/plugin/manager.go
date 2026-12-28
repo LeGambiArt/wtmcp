@@ -658,6 +658,27 @@ func (m *Manager) registerAuthBindings(name string, handle *Handle) error {
 // IMPORTANT: This method writes to m.proxy (RegisterPlugin) and reads
 // from m.manifests/m.envGroups — it must be called sequentially, never
 // from concurrent goroutines.
+// injectSAMLFinalURL adds the SAML flow's final URL to a plugin's
+// resolved config JSON so its app-level login exchange can pick up
+// SP-specific tokens. Resolved configs are always JSON objects; a
+// non-object payload means something is wrong upstream, so fail loudly
+// rather than silently dropping the URL (the plugin would then miss its
+// token and disable itself on init).
+func injectSAMLFinalURL(cfgJSON json.RawMessage, finalURL string) json.RawMessage {
+	var cfgMap map[string]any
+	if err := json.Unmarshal(cfgJSON, &cfgMap); err != nil {
+		log.Printf("WARNING: cannot inject saml_init_final_url: resolved config is not a JSON object: %v", err)
+		return cfgJSON
+	}
+	cfgMap["saml_init_final_url"] = finalURL
+	patched, err := json.Marshal(cfgMap)
+	if err != nil {
+		log.Printf("WARNING: cannot inject saml_init_final_url: %v", err)
+		return cfgJSON
+	}
+	return patched
+}
+
 func (m *Manager) preparePlugin(ctx context.Context, name string) (*Handle, error) {
 	manifest, ok := m.manifests[name]
 	if !ok {
@@ -769,6 +790,10 @@ func (m *Manager) preparePlugin(ctx context.Context, name string) (*Handle, erro
 		TLS:             tlsCfg,
 	}
 
+	// Keep-token-on-redirect is resolved once: three client-building
+	// branches below consume the same flag.
+	keepTokenOnRedirect := manifest.Services.Auth.KeepTokenOnRedirect != nil && *manifest.Services.Auth.KeepTokenOnRedirect
+
 	// Build per-plugin HTTP client based on auth and TLS config.
 	// Kerberos gets a cookie jar + SPNEGORoundTripper.
 	// mTLS gets a client with custom TLS transport.
@@ -777,7 +802,7 @@ func (m *Manager) preparePlugin(ctx context.Context, name string) (*Handle, erro
 	case m.isKerberosAuth(manifest):
 		spn := config.ResolveVars(manifest.Services.Auth.SPN, vars)
 		proactive := manifest.Services.Auth.SPNEGOProactive == nil || *manifest.Services.Auth.SPNEGOProactive
-		client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout, manifest.Services.Auth.KeepTokenOnRedirect != nil && *manifest.Services.Auth.KeepTokenOnRedirect)
+		client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout, keepTokenOnRedirect)
 		if err != nil {
 			return nil, fmt.Errorf("[%s] create kerberos client: %w", name, err)
 		}
@@ -799,7 +824,7 @@ func (m *Manager) preparePlugin(ctx context.Context, name string) (*Handle, erro
 		if kp, ok := pa.Provider.(*auth.KerberosProvider); ok {
 			spn := kp.SPN()
 			proactive := manifest.Services.Auth.SPNEGOProactive == nil || *manifest.Services.Auth.SPNEGOProactive
-			client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout, manifest.Services.Auth.KeepTokenOnRedirect != nil && *manifest.Services.Auth.KeepTokenOnRedirect)
+			client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout, keepTokenOnRedirect)
 			if err != nil {
 				return nil, fmt.Errorf("[%s] create kerberos client: %w", name, err)
 			}
@@ -835,7 +860,7 @@ func (m *Manager) preparePlugin(ctx context.Context, name string) (*Handle, erro
 		if kp, ok := pa.Provider.(*auth.KerberosProvider); ok {
 			spn := kp.SPN()
 			proactive := manifest.Services.Auth.SPNEGOProactive == nil || *manifest.Services.Auth.SPNEGOProactive
-			client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout, manifest.Services.Auth.KeepTokenOnRedirect != nil && *manifest.Services.Auth.KeepTokenOnRedirect)
+			client, err := proxy.NewKerberosClient(spn, proactive, pa.AllowPrivateIPs, pa.TLS, m.cfg.HTTP.Timeout, keepTokenOnRedirect)
 			if err != nil {
 				return nil, fmt.Errorf("[%s] create kerberos client: %w", name, err)
 			}
@@ -881,13 +906,7 @@ func (m *Manager) preparePlugin(ctx context.Context, name string) (*Handle, erro
 	// landing) to the plugin so its app-level login exchange can pick up
 	// SP-specific tokens without re-running the IdP flow.
 	if samlFinalURL != "" {
-		var cfgMap map[string]any
-		if json.Unmarshal(cfgJSON, &cfgMap) == nil {
-			cfgMap["saml_init_final_url"] = samlFinalURL
-			if patched, err := json.Marshal(cfgMap); err == nil {
-				cfgJSON = patched
-			}
-		}
+		cfgJSON = injectSAMLFinalURL(cfgJSON, samlFinalURL)
 	}
 
 	handle := NewHandle(manifest, m.svcHandler, processCfg, m.cfg.Plugins.ToolCallTimeout, vars)

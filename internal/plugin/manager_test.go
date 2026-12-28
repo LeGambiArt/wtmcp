@@ -3134,3 +3134,30 @@ func TestDecryptCredentialSecurefileCloexec(t *testing.T) {
 		}
 	})
 }
+
+func TestInjectSAMLFinalURL(t *testing.T) {
+	base := map[string]any{"existing": "kept", "nested": map[string]any{"a": 1}}
+	cfg, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	patched := injectSAMLFinalURL(cfg, "https://sp.example.com/so/abc123")
+	var out map[string]any
+	if err := json.Unmarshal(patched, &out); err != nil {
+		t.Fatalf("patched config is not valid JSON: %v", err)
+	}
+	if out["saml_init_final_url"] != "https://sp.example.com/so/abc123" {
+		t.Errorf("saml_init_final_url = %v, want the SAML final URL", out["saml_init_final_url"])
+	}
+	if out["existing"] != "kept" {
+		t.Error("existing config keys must survive the injection")
+	}
+
+	// Non-object resolved config: unchanged (and the caller logs a warning).
+	patched = injectSAMLFinalURL(json.RawMessage(`["not","an","object"]`), "https://sp.example.com/so/abc123")
+	var arr []any
+	if err := json.Unmarshal(patched, &arr); err != nil || len(arr) != 3 {
+		t.Errorf("non-object config must be returned unchanged, got %s", patched)
+	}
+}

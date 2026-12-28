@@ -86,12 +86,6 @@ type SPNEGORoundTripper struct {
 // only sent after a 401 Negotiate challenge (useful for plugins that auth
 // via SSO/SAML redirects rather than direct Kerberos).
 func NewSPNEGORoundTripper(spn string, next http.RoundTripper, proactiveTimeout time.Duration, proactive bool) *SPNEGORoundTripper {
-	if next == nil {
-		next = http.DefaultTransport
-	}
-	if proactiveTimeout <= 0 {
-		proactiveTimeout = defaultProactiveTimeout
-	}
 	return newSPNEGORoundTripper(spn, next, proactiveTimeout, proactive, false)
 }
 
@@ -103,14 +97,6 @@ func (s *SPNEGORoundTripper) WithKeepTokenOnRedirectWhen(cond bool) *SPNEGORound
 	if cond {
 		s.keepOnRedirect = true
 	}
-	return s
-}
-
-// WithKeepTokenOnRedirect opts out of the cross-host redirect token
-// suppression: the Negotiate token follows redirects into hosts the
-// plugin already lists in allowed_domains.
-func (s *SPNEGORoundTripper) WithKeepTokenOnRedirect() *SPNEGORoundTripper {
-	s.keepOnRedirect = true
 	return s
 }
 
