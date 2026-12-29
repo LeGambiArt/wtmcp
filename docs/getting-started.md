@@ -195,11 +195,18 @@ single `env.d/google.env`.
 
 ## 5. Register with Your AI Client
 
-Run the following command from your project directory (or from `$HOME` for
-global registration — see the Note below):
+By default, `wtmcpctl` uses the current directory. If it is on your `PATH`,
+run this command from your project directory.
 
 ```bash
-./wtmcpctl agent enable claude
+wtmcpctl agent enable claude
+```
+
+If you built from source, stay in the directory containing the binaries.
+Use `--dir` (or `-d`) to point to an existing project directory.
+
+```bash
+./wtmcpctl agent enable claude --dir /path/to/project
 ```
 
 Expected output:
@@ -209,22 +216,22 @@ Expected output:
 Config file: /path/to/project/.mcp.json
 ```
 
-This command writes an `.mcp.json` file in the current directory. Your AI
-client reads that file at startup and uses it to discover the wtmcp server.
+Both commands write `.mcp.json` in the project directory. Your AI client
+reads that file at startup and uses it to discover the wtmcp server.
 **You never start the server manually** — the AI client launches it
 automatically whenever it needs to call an MCP tool.
 
-> **Tip:** The same command works for Gemini CLI, Cursor, and Codex — just swap the
-> agent name:
+> **Tip:** For other clients, replace `claude` with the agent name. For
+> example, with `wtmcpctl` on your `PATH`, run one of these from your project.
 >
 > ```bash
-> ./wtmcpctl agent enable gemini   # writes .gemini/settings.json
-> ./wtmcpctl agent enable cursor   # writes .cursor/mcp.json
-> ./wtmcpctl agent enable codex    # writes .codex/config.toml
+> wtmcpctl agent enable gemini   # writes .gemini/settings.json
+> wtmcpctl agent enable cursor   # writes .cursor/mcp.json
+> wtmcpctl agent enable codex    # writes .codex/config.toml
 > ```
 
-> **Note:** Registration is project-scoped by default. Running
-> `./wtmcpctl agent enable claude` inside a project directory creates a
-> `.mcp.json` that applies only to that project. Running the same command from
-> `$HOME` creates `~/.mcp.json`, which Claude Code picks up for any project
-> that does not have its own `.mcp.json`.
+> **Note:** To write `~/.mcp.json` without changing directories, run
+> `./wtmcpctl agent enable claude --dir "$HOME"` from the build directory.
+> This writes a project-scoped file. Claude Code stores
+> [user-scoped servers](https://code.claude.com/docs/en/mcp#user-scope)
+> in `~/.claude.json`.
